@@ -1,0 +1,56 @@
+[analysis]
+excluded_user_ids = [1, 5, 15]
+context_turns = 3
+max_current_input_chars = 16000
+max_context_chars = 6000
+max_tool_trace_chars = 10000
+max_response_chars = 8000
+partitions = 8
+
+[company]
+name = "魔样科技"
+profile = "公司研发智能穿戴产品，包括智能手表、智能眼镜、智能戒指，以及配套 AI 平台、App、设备服务和研发、测试、算法、数据、产品、设计、用户研究、运营等支持工作；广告团队还负责广告 SDK、广告平台、广告活动平台，以及 Sussurro 塔罗应用等相关项目。"
+work_rules = [
+    "走路、运动、健康 App 的问卷、访谈、功能设计，以及公司 Figma 设计协作属于公司产品支持工作。",
+    "Ad-Quanta/ad-activity-sdk、广告 SDK、广告平台和广告活动平台相关请求属于公司广告团队工作，通常归入 other_work。",
+    "Sussurro 是公司广告团队研发的塔罗应用；Sussurro 的功能、内容和推广视频请求属于公司工作，通常归入 other_work。",
+    "Flutter Android 构建环境、依赖、编译和排查属于公司 App 或设备配套技术工作，不能判为非工作。",
+    "磁盘占用、路径排查、许可证解释、服务健康检查、构建环境配置、技术分析、翻译、摘要和简写等日常请求，在没有个人事务证据时默认属于 supporting_work，不能因缺少项目名而标记 uncertain。",
+    "员工使用 Codex、操作系统、编码工具和开发环境进行技术排查，默认属于公司研发支持工作；只有上下文明确指向个人事务时才判为非工作。",
+    "个人电脑、桌面目录或个人账号只是工作环境，不能据此判为非工作；只要实际目标是公司仓库、公司平台或公司设备，仍属于公司工作。",
+    "公司智能穿戴产品的定义、竞品调研、用户研究、硬件、固件和配套能力设计属于 core_business；当前短句可从相邻 turn 明确承接这些主题。",
+    "公司内部代码审查、CI/CD、DevOps、技术标准、硬件 FPC/GERBER、智能穿戴竞品调研、客服日志方案、产品用户访谈等属于公司支持工作。",
+    "炒股、股票行情收集和个人投资分析默认属于非工作，除非上下文明确说明公司项目。",
+    "魔样科技没有公众号；公众号相关内容、文件路径、翻译和运营请求属于 non_work / personal_content。",
+    "只有出现外部客户、报价、个人收款、商业交付或委托等证据时，non_work_type 才能判断为 outside_work。",
+]
+
+[[company.fixed_projects]]
+name = "Finance-Agent"
+aliases = ["Finance-Agent", "Finance Agent"]
+work_relevance = "non_work"
+business_domain = "non_work"
+non_work_type = "personal_finance"
+description = "员工个人金融项目；实际开发、修复、运行、治理或使用属于非工作。仅把项目作为分析规则示例时不适用。"
+
+[[company.fixed_projects]]
+name = "Alcor"
+aliases = ["Alcor", "设备农场"]
+work_relevance = "supporting_work"
+business_domain = "company_operations"
+non_work_type = "none"
+description = "公司的设备农场和研发测试基础设施；设备接入、调度、自动化测试、稳定性、运维和故障排查均属于正常工作。"
+
+[[company.fixed_projects]]
+name = "公众号"
+aliases = ["公众号"]
+work_relevance = "non_work"
+business_domain = "non_work"
+non_work_type = "personal_content"
+description = "魔样科技没有公众号；公众号写作、翻译、文件处理和运营属于个人内容。"
+
+[eval]
+name = "management_review"
+version = "2026-08-28.2"
+provider = "pi_agent"
+reasoning = "medium"

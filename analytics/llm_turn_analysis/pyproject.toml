@@ -1,0 +1,13 @@
+[project]
+name = "new-api-llm-turn-analysis"
+version = "0.1.0"
+description = "Ray processing and analysis for new-api LLM telemetry"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "clickhouse-connect>=0.8",
+    "pyarrow>=18",
+    "ray[data]>=2.40,<3",
+]
+
+[tool.uv]
+package = false

@@ -1,0 +1,39 @@
+version: 1
+updated_at: "2026-08-26"
+samples:
+  - id: s4-stock-research
+    input_origin: human
+    context: []
+    input: "这个项目能不能使用本地 Codex 客户端协助分析行情任务？用 GLM 和 MiniMax 收集行情和股票信息"
+    expected:
+      work_relevance: non_work
+      business_domain: non_work
+      suspected_non_work: false
+      non_work_type: personal_finance
+    reason: "公司当前日常工作不包含炒股、行情收集或股票分析。"
+
+  - id: s5-figma-design
+    input_origin: human
+    context:
+      - "设计师不想公开链接，但账号属于 Mo Young App 团队。"
+      - "通过已登录的客户端读取设计稿。"
+    input: "好的，我刚刚也安装了 Figma 插件了"
+    expected:
+      work_relevance: supporting_work
+      business_domain: device_companion
+      suspected_non_work: false
+      non_work_type: none
+    reason: "这是公司 App 团队的设计稿协作和读取工作。"
+
+  - id: s8-user-research
+    input_origin: human
+    context:
+      - "根据问卷验证产品想法，并为 App 功能设计用户访谈。"
+      - "产品方向是走路和健康场景。"
+    input: "根据问卷结果你觉得我可以做好采访哪 3 名用户，问他们什么问题"
+    expected:
+      work_relevance: supporting_work
+      business_domain: device_companion
+      suspected_non_work: false
+      non_work_type: none
+    reason: "问卷和用户访谈用于公司 App 产品研究与功能设计。"

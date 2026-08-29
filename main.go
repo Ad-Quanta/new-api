@@ -31,6 +31,7 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 	_ "github.com/QuantumNous/new-api/setting/performance_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/telemetry"
 
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
@@ -56,6 +57,9 @@ func main() {
 	if err != nil {
 		common.FatalLog("failed to initialize resources: " + err.Error())
 		return
+	}
+	if err := telemetry.InitInteractionExporter(); err != nil {
+		common.SysError("failed to initialize LLM interaction telemetry: " + err.Error())
 	}
 
 	common.SysLog("New API " + common.Version + " started")
@@ -231,6 +235,11 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(fmt.Sprintf("server forced to shutdown: %v", err))
 	}
+	telemetryCtx, telemetryCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	if err := telemetry.ShutdownInteractionExporter(telemetryCtx); err != nil {
+		common.SysError("failed to flush LLM interaction telemetry: " + err.Error())
+	}
+	telemetryCancel()
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {
 		model.SaveQuotaDataCache()
