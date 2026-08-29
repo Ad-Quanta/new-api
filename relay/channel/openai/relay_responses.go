@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/telemetry"
 
 	"github.com/gin-gonic/gin"
 )
@@ -33,6 +34,11 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if oaiError := responsesResponse.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
 		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
 	}
+	telemetry.RecordGenAIResponse(c.Request.Context(), telemetry.GenAIResponse{
+		ID:    responsesResponse.ID,
+		Model: responsesResponse.Model,
+	})
+	telemetry.RecordGenAIUsage(c.Request.Context(), responsesResponse.Usage)
 
 	// 写入新的 response body
 	service.IOCopyBytesGracefully(c, resp, responseBody)
@@ -98,6 +104,11 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		switch streamResponse.Type {
 		case "response.completed", "response.done":
 			if streamResponse.Response != nil {
+				telemetry.RecordGenAIResponse(c.Request.Context(), telemetry.GenAIResponse{
+					ID:    streamResponse.Response.ID,
+					Model: streamResponse.Response.Model,
+				})
+				telemetry.RecordGenAIUsage(c.Request.Context(), streamResponse.Response.Usage)
 				if streamResponse.Response.Usage != nil {
 					if streamResponse.Response.Usage.InputTokens != 0 {
 						usage.PromptTokens = streamResponse.Response.Usage.InputTokens

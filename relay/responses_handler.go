@@ -1,9 +1,12 @@
 package relay
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -15,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/QuantumNous/new-api/telemetry"
 
 	"github.com/gin-gonic/gin"
 )
@@ -76,8 +80,11 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		return types.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), types.ErrorCodeInvalidApiType, types.ErrOptionWithSkipRetry())
 	}
 	adaptor.Init(info)
+	telemetryRequest := *request
 	var requestBody io.Reader
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	passThrough := model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled
+	if passThrough {
+		telemetryRequest = *responsesReq
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
@@ -87,6 +94,16 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *request)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		}
+		switch converted := convertedRequest.(type) {
+		case dto.OpenAIResponsesRequest:
+			telemetryRequest = converted
+		case *dto.OpenAIResponsesRequest:
+			if converted != nil {
+				telemetryRequest = *converted
+			}
+		default:
+			telemetryRequest.Model = info.UpstreamModelName
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
 		jsonData, err := common.Marshal(convertedRequest)
@@ -98,6 +115,9 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		jsonData, err = relaycommon.RemoveDisabledFields(jsonData, info.ChannelOtherSettings, info.ChannelSetting.PassThroughBodyEnabled)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		}
+		if !info.ChannelOtherSettings.AllowServiceTier {
+			telemetryRequest.ServiceTier = ""
 		}
 
 		// apply param override
@@ -117,6 +137,28 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		jsonData = nil
 		requestBody = body
 	}
+	if telemetryRequest.Model == "" {
+		telemetryRequest.Model = info.UpstreamModelName
+	}
+	requestContext := c.Request.Context()
+	genAIContext := telemetry.StartGenAIResponse(requestContext, c.Request.Header, telemetry.GenAIRequest{
+		Provider:           telemetry.GenAIProvider(info.ChannelType),
+		Model:              telemetryRequest.Model,
+		ServerURL:          info.ChannelBaseUrl,
+		PreviousResponseID: telemetryRequest.PreviousResponseID,
+		ReasoningLevel:     info.GetReasoningEffort(),
+		ServiceTier:        telemetryRequest.ServiceTier,
+		MaxTokens:          telemetryRequest.MaxOutputTokens,
+		Temperature:        telemetryRequest.Temperature,
+		TopP:               telemetryRequest.TopP,
+		Stream:             info.IsStream,
+		Compacted:          info.RelayMode == relayconstant.RelayModeResponsesCompact,
+	})
+	c.Request = c.Request.WithContext(genAIContext)
+	defer func() {
+		telemetry.EndGenAIResponse(genAIContext, genAIErrorType(newAPIError))
+		c.Request = c.Request.WithContext(requestContext)
+	}()
 
 	var httpResp *http.Response
 	resp, err := adaptor.DoRequest(c, info, requestBody)
@@ -145,6 +187,9 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 	}
 
 	usageDto := usage.(*dto.Usage)
+	telemetry.RecordGenAIUsage(genAIContext, usageDto)
+	telemetry.EndGenAIResponse(genAIContext, "")
+	c.Request = c.Request.WithContext(requestContext)
 	if info.RelayMode == relayconstant.RelayModeResponsesCompact {
 		originModelName := info.OriginModelName
 		originPriceData := info.PriceData
@@ -168,4 +213,23 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		service.PostTextConsumeQuota(c, info, usageDto, nil)
 	}
 	return nil
+}
+
+func genAIErrorType(err *types.NewAPIError) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	if code := err.GetErrorCode(); code != "" {
+		return string(code)
+	}
+	if err.StatusCode > 0 {
+		return strconv.Itoa(err.StatusCode)
+	}
+	return "_OTHER"
 }
