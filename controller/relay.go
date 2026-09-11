@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -71,19 +72,37 @@ func geminiRelayHandler(c *gin.Context, info *relaycommon.RelayInfo) *types.NewA
 func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	requestId := c.GetString(common.RequestIdKey)
+	if requestId == "" {
+		requestId = common.NewRequestId()
+		c.Set(common.RequestIdKey, requestId)
+	}
+	startedAt := common.GetContextKeyTime(c, constant.ContextKeyRequestStartTime)
+	if startedAt.IsZero() {
+		startedAt = time.Now()
+	}
 	//group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 	//originalModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 
 	var (
 		newAPIError *types.NewAPIError
 		ws          *websocket.Conn
+		request     dto.Request
+		relayInfo   *relaycommon.RelayInfo
+		err         error
+		traceInput  string
 	)
+	var responseCapture *traceResponseWriter
+	if common.LLMTraceEnabled && common.LLMTraceMaxOutputBytes > 0 && relayFormat != types.RelayFormatOpenAIRealtime {
+		responseCapture = &traceResponseWriter{ResponseWriter: c.Writer, max: common.LLMTraceMaxOutputBytes + 1}
+		c.Writer = responseCapture
+	}
 
 	if relayFormat == types.RelayFormatOpenAIRealtime {
 		var err error
 		ws, err = upgrader.Upgrade(c.Writer, c.Request, nil)
 		if err != nil {
 			helper.WssError(c, ws, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry()).ToOpenAIError())
+			model.RecordTrace(model.TraceParams{RequestID: requestId, Path: c.Request.URL.Path, ClientProtocol: string(relayFormat), Error: err, StartedAt: startedAt, StatusCode: http.StatusBadGateway})
 			return
 		}
 		defer ws.Close()
@@ -107,9 +126,60 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 				})
 			}
 		}
+		output := ""
+		if responseCapture != nil {
+			output = responseCapture.body.String()
+		}
+		system := ""
+		if channelName, ok := constant.ChannelTypeNames[c.GetInt("channel_type")]; ok {
+			system = channelName
+		}
+		var traceErr error
+		if newAPIError != nil {
+			traceErr = newAPIError
+		}
+		isStream := false
+		firstResponseAt := time.Time{}
+		if relayInfo != nil {
+			startedAt = relayInfo.StartTime
+			isStream = relayInfo.IsStream
+			if traceErr == nil && relayInfo.StreamStatus != nil &&
+				(!relayInfo.StreamStatus.IsNormalEnd() || relayInfo.StreamStatus.HasErrors()) {
+				traceErr = errors.New("stream failed")
+			}
+			if relayInfo.HasSendResponse() {
+				firstResponseAt = relayInfo.FirstResponseTime
+			}
+		}
+		model.RecordTrace(model.TraceParams{
+			RequestID:       requestId,
+			Path:            c.Request.URL.Path,
+			System:          system,
+			ClientProtocol:  string(relayFormat),
+			Input:           traceInput,
+			Output:          output,
+			Model:           c.GetString("original_model"),
+			Error:           traceErr,
+			StartedAt:       startedAt,
+			StatusCode:      c.Writer.Status(),
+			TraceParent:     c.GetHeader("traceparent"),
+			TraceState:      c.GetHeader("tracestate"),
+			IsStream:        isStream,
+			FirstResponseAt: firstResponseAt,
+		})
 	}()
 
-	request, err := helper.GetAndValidateRequest(c, relayFormat)
+	request, err = helper.GetAndValidateRequest(c, relayFormat)
+	contentType := strings.ToLower(strings.TrimSpace(strings.SplitN(c.GetHeader("Content-Type"), ";", 2)[0]))
+	if common.LLMTraceEnabled && common.LLMTraceMaxInputBytes > 0 &&
+		(contentType == "" || contentType == "application/json" || strings.HasSuffix(contentType, "+json")) {
+		if storage, storageErr := common.GetBodyStorage(c); storageErr == nil {
+			if _, seekErr := storage.Seek(0, io.SeekStart); seekErr == nil {
+				data, _ := io.ReadAll(io.LimitReader(storage, int64(common.LLMTraceMaxInputBytes)+1))
+				traceInput = string(data)
+			}
+		}
+	}
 	if err != nil {
 		// Map "request body too large" to 413 so clients can handle it correctly
 		if common.IsRequestBodyTooLargeError(err) || errors.Is(err, common.ErrRequestBodyTooLarge) {
@@ -120,7 +190,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		return
 	}
 
-	relayInfo, err := relaycommon.GenRelayInfo(c, relayFormat, request, ws)
+	relayInfo, err = relaycommon.GenRelayInfo(c, relayFormat, request, ws)
 	if err != nil {
 		newAPIError = types.NewError(err, types.ErrorCodeGenRelayInfoFailed)
 		return
@@ -253,6 +323,33 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			perfmetrics.RecordRelaySample(relayInfo, false, 0)
 		})
 	}
+}
+
+type traceResponseWriter struct {
+	gin.ResponseWriter
+	body bytes.Buffer
+	max  int
+}
+
+var _ gin.ResponseWriter = (*traceResponseWriter)(nil)
+
+func (w *traceResponseWriter) Write(data []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(data)
+	contentType := strings.ToLower(strings.TrimSpace(strings.SplitN(w.Header().Get("Content-Type"), ";", 2)[0]))
+	isText := strings.HasPrefix(contentType, "text/") || contentType == "application/json" ||
+		contentType == "application/x-ndjson" || contentType == "application/json-seq" || strings.HasSuffix(contentType, "+json")
+	if isText && w.max > 0 && w.body.Len() < w.max {
+		end := w.max - w.body.Len()
+		if end > n {
+			end = n
+		}
+		_, _ = w.body.Write(data[:end])
+	}
+	return n, err
+}
+
+func (w *traceResponseWriter) WriteString(value string) (int, error) {
+	return w.Write([]byte(value))
 }
 
 var upgrader = websocket.Upgrader{
