@@ -93,6 +93,13 @@ var MemoryCacheEnabled bool
 
 var LogConsumeEnabled = true
 
+var LLMTraceEnabled = false
+var LLMTraceMaxInputBytes = 32768
+var LLMTraceMaxOutputBytes = 32768
+
+// Keep trace payloads within the smallest shared TEXT capacity.
+const LLMTraceMaxContentBytes = 64*1024 - 1
+
 var TLSInsecureSkipVerify bool
 var InsecureTLSConfig = &tls.Config{InsecureSkipVerify: true}
 

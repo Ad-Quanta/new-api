@@ -347,6 +347,7 @@ func migrateDB() error {
 		&Redemption{},
 		&Ability{},
 		&Log{},
+		&Trace{},
 		&Midjourney{},
 		&TopUp{},
 		&QuotaData{},
@@ -399,7 +400,7 @@ func migrateLOGDB() error {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return migrateClickHouseLogDB()
 	}
-	return LOG_DB.AutoMigrate(&Log{})
+	return LOG_DB.AutoMigrate(&Log{}, &Trace{})
 }
 
 func migrateClickHouseLogDB() error {
@@ -407,7 +408,13 @@ func migrateClickHouseLogDB() error {
 	if err := LOG_DB.Exec(clickHouseLogCreateTableSQL(ttlDays)).Error; err != nil {
 		return err
 	}
-	return syncClickHouseLogTTL(ttlDays)
+	if err := LOG_DB.Exec(clickHouseTraceCreateTableSQL(ttlDays)).Error; err != nil {
+		return err
+	}
+	if err := syncClickHouseTTL("logs", ttlDays); err != nil {
+		return err
+	}
+	return syncClickHouseTTL("traces", ttlDays)
 }
 
 func clickHouseLogTTLDays() int {
@@ -462,28 +469,58 @@ PARTITION BY toYYYYMM(toDateTime(created_at))
 ORDER BY (created_at, request_id)%s`, clickHouseLogTTLClause(ttlDays))
 }
 
-func syncClickHouseLogTTL(ttlDays int) error {
-	expression := clickHouseLogTTLExpression(ttlDays)
-	if expression != "" {
-		return LOG_DB.Exec("ALTER TABLE logs MODIFY TTL " + expression).Error
-	}
-
-	hasTTL, err := clickHouseLogTableHasTTL()
-	if err != nil {
-		return err
-	}
-	if !hasTTL {
-		return nil
-	}
-	return LOG_DB.Exec("ALTER TABLE logs REMOVE TTL").Error
+func clickHouseTraceCreateTableSQL(ttlDays int) string {
+	return fmt.Sprintf(`
+CREATE TABLE IF NOT EXISTS traces (
+	id String,
+	request_id String DEFAULT '',
+	trace_id String DEFAULT '',
+	span_id String DEFAULT '',
+	parent_span_id String DEFAULT '',
+	trace_state String DEFAULT '',
+	trace_flags UInt8 DEFAULT 0,
+	operation String DEFAULT '',
+	provider String DEFAULT '',
+	model String DEFAULT '',
+	status String DEFAULT '',
+	status_code String DEFAULT '',
+	status_message String DEFAULT '',
+	kind String DEFAULT '',
+	error String DEFAULT '',
+	started_at Int64 DEFAULT 0,
+	ended_at Int64 DEFAULT 0,
+	duration Int64 DEFAULT 0,
+	is_stream UInt8 DEFAULT 0,
+	session_id String DEFAULT '',
+	turn_id String DEFAULT '',
+	input String DEFAULT '',
+	output String DEFAULT '',
+	attributes String DEFAULT '',
+	events String DEFAULT '[]',
+	links String DEFAULT '[]',
+	dropped_attributes_count Int32 DEFAULT 0,
+	dropped_events_count Int32 DEFAULT 0,
+	dropped_links_count Int32 DEFAULT 0,
+	created_at Int64 DEFAULT 0
+)
+ENGINE = MergeTree()
+PARTITION BY toYYYYMM(toDateTime(created_at))
+ORDER BY (created_at, request_id, trace_id, span_id)%s`, clickHouseLogTTLClause(ttlDays))
 }
 
-func clickHouseLogTableHasTTL() (bool, error) {
-	var createTableSQL string
-	if err := LOG_DB.Raw("SHOW CREATE TABLE logs").Scan(&createTableSQL).Error; err != nil {
-		return false, err
+func syncClickHouseTTL(table string, ttlDays int) error {
+	expression := clickHouseLogTTLExpression(ttlDays)
+	if expression != "" {
+		return LOG_DB.Exec("ALTER TABLE " + table + " MODIFY TTL " + expression).Error
 	}
-	return clickHouseCreateTableHasTTL(createTableSQL), nil
+	var createTableSQL string
+	if err := LOG_DB.Raw("SHOW CREATE TABLE " + table).Scan(&createTableSQL).Error; err != nil {
+		return err
+	}
+	if !clickHouseCreateTableHasTTL(createTableSQL) {
+		return nil
+	}
+	return LOG_DB.Exec("ALTER TABLE " + table + " REMOVE TTL").Error
 }
 
 func clickHouseCreateTableHasTTL(createTableSQL string) bool {
