@@ -95,7 +95,7 @@ def describe_error(content):
     """拆成状态码和一行摘要，去掉 URL 和多余空白，避免撑乱版面。"""
     text = (content or "").strip()
     match = STATUS_CODE_RE.match(text)
-    status = match.group(1) if match else "错误"
+    status = match.group(1) if match else "未知"
     detail = text[match.end():] if match else text
     detail = WHITESPACE_RE.sub(" ", URL_RE.sub("", detail)).strip(" ,:;-")
     if len(detail) > MAX_ERROR_TEXT:
@@ -147,7 +147,7 @@ def build_card(cfg, since, now, stats, breakdown, errs, oks, hourly):
         for (status, detail), models in ordered[:MAX_ERROR_TYPES]:
             count = sum(models.values())
             model_text = "、".join(sorted(models, key=models.get, reverse=True)[:MAX_MODELS_PER_ERROR])
-            block.append("　**{}** ×{}".format(status, count))
+            block.append("　**错误码**：{} ×{}".format(status, count))
             block.append("　　**模型**：{}".format(model_text))
             block.append("　　**错误说明**：{}".format(detail))
         if len(ordered) > MAX_ERROR_TYPES:
