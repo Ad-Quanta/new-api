@@ -1,0 +1,39 @@
+# new-api 渠道报错汇总配置模板
+#
+# 复制到 /data/stacks/new-api/channel_alert.toml（仓库外），填好密钥后
+# chmod 600。仓库内不要放真实 webhook 和密码。
+
+# 脚本自身连续失败的健康状态文件。
+health_file = "/data/stacks/new-api/channel_alert_health.json"
+
+[clickhouse]
+host = "10.0.30.155"
+port = 8123
+user = "REPLACE_ME"
+password = "REPLACE_ME"
+database = "ods"
+table = "logs"
+
+[report]
+# 常规检查窗口：窗口内没有报错就不推送
+window_seconds = 600
+# 整点小时汇总的统计跨度
+hourly_seconds = 3600
+# 单次最多统计多少条最新日志，突发流量时给查询封顶
+max_rows = 5000
+# 脚本连续失败多少次后推送「自身异常」告警
+failure_threshold = 3
+# 「自身异常」告警的静默期
+failure_silence_seconds = 1800
+
+[dingtalk]
+# 钉钉群机器人 webhook（安全设置选「自定义关键词」，关键词填 中转站）
+webhook = "https://oapi.dingtalk.com/robot/send?access_token=REPLACE_ME"
+keyword = "中转站"
+# 如果安全设置改用「加签」，把密钥填在这里；用关键词则留空
+secret = ""
+
+# 渠道 ID 到名称的映射。不填会显示 #ID。
+[channel_names]
+# 29 = "SuperToken"
+# 26 = "某供应商"

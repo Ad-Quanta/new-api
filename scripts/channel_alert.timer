@@ -1,0 +1,10 @@
+[Unit]
+Description=每 10 分钟检查一次渠道报错（09:00–12:00、14:00–20:00）
+
+[Timer]
+OnCalendar=*-*-* 09..11:10/10:00
+OnCalendar=*-*-* 14..19:10/10:00
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

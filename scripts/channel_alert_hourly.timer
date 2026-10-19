@@ -1,0 +1,10 @@
+[Unit]
+Description=整点推送渠道报错小时汇总
+
+[Timer]
+OnCalendar=*-*-* 10..12:00:00
+OnCalendar=*-*-* 15..20:00:00
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

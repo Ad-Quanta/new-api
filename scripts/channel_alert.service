@@ -1,0 +1,7 @@
+[Unit]
+Description=new-api 渠道报错汇总（10 分钟窗口，有错才推）
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/hadoop/Projects/new-api/scripts/channel_alert.py --config /data/stacks/new-api/channel_alert.toml
