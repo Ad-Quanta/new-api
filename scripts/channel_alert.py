@@ -21,11 +21,14 @@ import urllib.parse
 import urllib.request
 
 STATUS_CODE_RE = re.compile(r"^status_code=(\d+)")
-MAX_ERROR_TEXT = 160
+URL_RE = re.compile(r"https?://\S+")
+WHITESPACE_RE = re.compile(r"\s+")
+MAX_ERROR_TEXT = 60
 LOG_TYPE_CONSUME = 2
 LOG_TYPE_ERROR = 5
 MAX_ERROR_TYPES = 5
 MAX_MODELS_PER_ERROR = 3
+MAX_CHANNELS = 5
 
 
 def load_config(path):
@@ -89,14 +92,18 @@ def summarize_logs(rows):
 
 
 def describe_error(content):
+    """拆成状态码和一行摘要，去掉 URL 和多余空白，避免撑乱版面。"""
     text = (content or "").strip()
     match = STATUS_CODE_RE.match(text)
-    if not match:
-        return text[:MAX_ERROR_TEXT] or "(空)"
-    detail = text[match.end():].lstrip(", ").strip()
-    if not detail:
-        return "`{}`".format(match.group(1))
-    return "`{}` {}".format(match.group(1), detail[:MAX_ERROR_TEXT])
+    status = match.group(1) if match else "错误"
+    detail = text[match.end():] if match else text
+    detail = WHITESPACE_RE.sub(" ", URL_RE.sub("", detail)).strip(" ,:;-")
+    if len(detail) > MAX_ERROR_TEXT:
+        detail = detail[:MAX_ERROR_TEXT]
+        if " " in detail:
+            detail = detail.rsplit(" ", 1)[0]
+        detail = detail.rstrip(" ,.;:-") + "…"
+    return status, detail or "无详细信息"
 
 
 def channel_label(cfg, channel_id):
@@ -108,41 +115,52 @@ def build_card(cfg, since, now, stats, breakdown, errs, oks, hourly):
     total = errs + oks
     span = "{}–{}".format(clock_text(since), clock_text(now))
     if hourly:
-        heading = "📊 中转站小时汇总 · {}".format(span)
         title = "中转站小时汇总 {}".format(span)
+        heading = "📊 中转站小时汇总 · {}".format(span)
     else:
-        heading = "🔴 中转站报错 · {}".format(span)
         title = "中转站报错 {}".format(span)
+        heading = "🔴 中转站报错 · {}".format(span)
 
-    lines = [heading, ""]
     if errs:
-        lines.append(
-            "请求 {}　报错 {}　报错率 {:.1f}%".format(total, errs, errs / total * 100)
-        )
+        summary = "请求 {} · 报错 {} · 报错率 {:.1f}%".format(total, errs, errs / total * 100)
     else:
-        lines.append("请求 {}　无报错".format(total))
+        summary = "请求 {} · 无报错".format(total)
 
-    ranked = sorted(stats.items(), key=lambda item: item[1]["errs"], reverse=True)
-    for channel_id, item in ranked:
-        if item["errs"] == 0:
-            continue
-        lines.append("")
-        lines.append(
-            "**{}** — 报错 {} / 请求 {}".format(
-                channel_label(cfg, channel_id), item["errs"], item["errs"] + item["oks"]
+    ranked = sorted(
+        (entry for entry in stats.items() if entry[1]["errs"] > 0),
+        key=lambda entry: entry[1]["errs"],
+        reverse=True,
+    )
+    blocks = [heading, summary]
+    for channel_id, item in ranked[:MAX_CHANNELS]:
+        channel_total = item["errs"] + item["oks"]
+        block = [
+            "**渠道 {}** — {} 请求 / {} 报错（{:.1f}%）".format(
+                channel_label(cfg, channel_id),
+                channel_total,
+                item["errs"],
+                item["errs"] / channel_total * 100,
             )
-        )
+        ]
         by_label = breakdown.get(channel_id, {})
         ordered = sorted(by_label.items(), key=lambda entry: sum(entry[1].values()), reverse=True)
-        for label, models in ordered[:MAX_ERROR_TYPES]:
+        for (status, detail), models in ordered[:MAX_ERROR_TYPES]:
             count = sum(models.values())
             model_text = "、".join(sorted(models, key=models.get, reverse=True)[:MAX_MODELS_PER_ERROR])
-            lines.append("· {} ×{}　`{}`".format(label, count, model_text))
+            block.append("　**{}** ×{} · {}".format(status, count, model_text))
+            block.append("　　{}".format(detail))
         if len(ordered) > MAX_ERROR_TYPES:
-            lines.append("· 另有 {} 类报错已折叠".format(len(ordered) - MAX_ERROR_TYPES))
+            block.append("　　另有 {} 类报错已折叠".format(len(ordered) - MAX_ERROR_TYPES))
+        blocks.append(block)
 
-    lines.extend(["", "> 检测时间：{}".format(now_text())])
-    return title, "\n".join(lines)
+    if len(ranked) > MAX_CHANNELS:
+        blocks.append("另有 {} 个渠道报错未列出".format(len(ranked) - MAX_CHANNELS))
+
+    text = "\n\n".join(
+        block if isinstance(block, str) else "  \n".join(block)
+        for block in blocks
+    )
+    return title, text
 
 
 def dingtalk_send(cfg, title, text):
