@@ -4,4 +4,4 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /home/hadoop/Projects/new-api/scripts/channel_alert.py --config /data/stacks/new-api/channel_alert.toml
+ExecStart=/usr/bin/python3 /data/stacks/new-api/channel_alert.py --config /data/stacks/new-api/channel_alert.toml

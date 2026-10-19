@@ -33,9 +33,12 @@ MAX_CHANNELS = 5
 
 def load_config(path):
     if not os.path.exists(path):
-        raise SystemExit("配置文件不存在：{}".format(path))
-    with open(path, "rb") as handle:
-        return tomllib.load(handle)
+        raise RuntimeError("配置文件不存在：{}".format(path))
+    try:
+        with open(path, "rb") as handle:
+            return tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise RuntimeError("配置文件读取失败：{}".format(exc)) from exc
 
 
 def now_text():
@@ -225,10 +228,23 @@ def run(cfg, hourly, dry_run):
 
 
 def load_health(path):
-    if not os.path.exists(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            health = json.load(handle)
+    except FileNotFoundError:
         return {"consecutive_failures": 0, "last_alert": 0}
-    with open(path, "r", encoding="utf-8") as handle:
-        return json.load(handle)
+    except (OSError, ValueError) as exc:
+        print("health 文件不可用，已重置：{}".format(exc))
+        return {"consecutive_failures": 0, "last_alert": 0}
+    if not isinstance(health, dict):
+        print("health 文件格式异常，已重置")
+        return {"consecutive_failures": 0, "last_alert": 0}
+    return health
+
+
+def health_int(health, key):
+    value = health.get(key, 0)
+    return value if isinstance(value, int) else 0
 
 
 def save_health(path, health):
@@ -242,14 +258,14 @@ def save_health(path, health):
 def report_failure(cfg, dry_run, exc):
     """脚本自身跑挂了也要能被发现，否则告警中断时无人知晓。"""
     health = load_health(cfg["health_file"])
-    failures = health.get("consecutive_failures", 0) + 1
+    failures = health_int(health, "consecutive_failures") + 1
     health["consecutive_failures"] = failures
 
     now = int(time.time())
     report = cfg["report"]
     if (
         failures >= report["failure_threshold"]
-        and now - health.get("last_alert", 0) >= report["failure_silence_seconds"]
+        and now - health_int(health, "last_alert") >= report["failure_silence_seconds"]
     ):
         text = "\n".join(
             [
@@ -269,7 +285,10 @@ def report_failure(cfg, dry_run, exc):
             print("自身异常告警发送失败：{}".format(alert_exc))
 
     if not dry_run:
-        save_health(cfg["health_file"], health)
+        try:
+            save_health(cfg["health_file"], health)
+        except OSError as save_exc:
+            print("health 文件写入失败：{}".format(save_exc))
 
 
 def main():
@@ -291,11 +310,19 @@ def main():
         help="只打印不发送，用于验证",
     )
     args = parser.parse_args()
-    cfg = load_config(args.config)
+    cfg = None
     try:
+        cfg = load_config(args.config)
         run(cfg, args.hourly, args.dry_run)
     except Exception as exc:
-        report_failure(cfg, args.dry_run, exc)
+        if cfg is None:
+            raise SystemExit(
+                "配置加载失败，无法读取钉钉 webhook，告警未发送：{}".format(exc)
+            )
+        try:
+            report_failure(cfg, args.dry_run, exc)
+        except Exception as alert_exc:
+            print("自身异常告警发送失败：{}".format(alert_exc))
         raise SystemExit("报错汇总脚本运行失败：{}".format(exc))
     if not args.dry_run:
         health = load_health(cfg["health_file"])
