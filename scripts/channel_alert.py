@@ -148,7 +148,7 @@ def build_card(cfg, since, now, stats, breakdown, errs, oks, hourly):
             count = sum(models.values())
             model_text = "、".join(sorted(models, key=models.get, reverse=True)[:MAX_MODELS_PER_ERROR])
             block.append("　**{}** ×{} · {}".format(status, count, model_text))
-            block.append("　　{}".format(detail))
+            block.append("　　**错误说明**：{}".format(detail))
         if len(ordered) > MAX_ERROR_TYPES:
             block.append("　　另有 {} 类报错已折叠".format(len(ordered) - MAX_ERROR_TYPES))
         blocks.append(block)
