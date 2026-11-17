@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -83,14 +84,17 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	//originalModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
 
 	var (
-		newAPIError *types.NewAPIError
-		ws          *websocket.Conn
-		relayInfo   *relaycommon.RelayInfo
-		traceInput  string
+		newAPIError         *types.NewAPIError
+		ws                  *websocket.Conn
+		relayInfo           *relaycommon.RelayInfo
+		traceInput          string
+		traceSessionID      string
+		traceTurnID         string
+		traceInputTruncated bool
 	)
 	var responseCapture *traceResponseWriter
 	if common.LLMTraceEnabled && common.LLMTraceMaxOutputBytes > 0 && relayFormat != types.RelayFormatOpenAIRealtime {
-		responseCapture = &traceResponseWriter{ResponseWriter: c.Writer, max: common.LLMTraceMaxOutputBytes + 1}
+		responseCapture = &traceResponseWriter{ResponseWriter: c.Writer, max: common.LLMTraceMaxOutputBytes + 1, rawMax: helper.TraceProcessingLimit(common.LLMTraceMaxOutputBytes)}
 		c.Writer = responseCapture
 	}
 
@@ -125,30 +129,41 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		output := ""
 		if responseCapture != nil {
-			output = responseCapture.body.String()
+			output = helper.TraceJSONPreview(responseCapture.body.Bytes(), common.LLMTraceMaxOutputBytes)
+			if responseCapture.capture != nil {
+				output = responseCapture.capture.Output()
+			}
 		}
-		system := ""
-		if channelName, ok := constant.ChannelTypeNames[c.GetInt("channel_type")]; ok {
-			system = channelName
-		}
+		system := constant.ChannelTypeNames[c.GetInt("channel_type")]
 		var traceErr error
 		if newAPIError != nil {
 			traceErr = newAPIError
 		}
 		isStream := false
+		streamEndReason := ""
 		firstResponseAt := time.Time{}
 		if relayInfo != nil {
 			startedAt = relayInfo.StartTime
 			isStream = relayInfo.IsStream
+			if relayInfo.StreamStatus != nil {
+				streamEndReason = string(relayInfo.StreamStatus.EndReason)
+			}
 			if traceErr == nil && relayInfo.StreamStatus != nil &&
 				(!relayInfo.StreamStatus.IsNormalEnd() || relayInfo.StreamStatus.HasErrors()) {
 				traceErr = errors.New("stream failed")
+				if relayInfo.StreamStatus.EndError != nil {
+					traceErr = relayInfo.StreamStatus.EndError
+				}
 			}
 			if relayInfo.HasSendResponse() {
 				firstResponseAt = relayInfo.FirstResponseTime
 			}
 		}
 		model.RecordTrace(model.TraceParams{
+			StreamEndReason: streamEndReason,
+			InputTruncated:  traceInputTruncated,
+			SessionID:       traceSessionID,
+			TurnID:          traceTurnID,
 			RequestID:       requestId,
 			Path:            c.Request.URL.Path,
 			System:          system,
@@ -167,13 +182,18 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}()
 
 	request, err := helper.GetAndValidateRequest(c, relayFormat)
+	traceSessionID, traceTurnID = helper.TraceIdentity(c.Request.Header, nil)
 	contentType := strings.ToLower(strings.TrimSpace(strings.SplitN(c.GetHeader("Content-Type"), ";", 2)[0]))
-	if common.LLMTraceEnabled && common.LLMTraceMaxInputBytes > 0 &&
+	if common.LLMTraceEnabled &&
 		(contentType == "" || contentType == "application/json" || strings.HasSuffix(contentType, "+json")) {
 		if storage, storageErr := common.GetBodyStorage(c); storageErr == nil {
-			if _, seekErr := storage.Seek(0, io.SeekStart); seekErr == nil {
-				data, _ := io.ReadAll(io.LimitReader(storage, int64(common.LLMTraceMaxInputBytes)+1))
-				traceInput = string(data)
+			if reader, readErr := storage.NewReader(); readErr == nil {
+				data, readErr := io.ReadAll(io.LimitReader(reader, int64(helper.TraceProcessingLimit(common.LLMTraceMaxInputBytes))+1))
+				reader.Close()
+				if readErr == nil {
+					traceSessionID, traceTurnID = helper.TraceIdentity(c.Request.Header, data)
+					traceInput, traceInputTruncated = helper.TraceInput(data, common.LLMTraceMaxInputBytes)
+				}
 			}
 		}
 	}
@@ -276,19 +296,35 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 type traceResponseWriter struct {
 	gin.ResponseWriter
-	body bytes.Buffer
-	max  int
+	body    bytes.Buffer
+	max     int
+	rawMax  int
+	capture *helper.TraceCapture
+	mu      sync.Mutex
 }
 
 var _ gin.ResponseWriter = (*traceResponseWriter)(nil)
 
 func (w *traceResponseWriter) Write(data []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(data)
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	contentType := strings.ToLower(strings.TrimSpace(strings.SplitN(w.Header().Get("Content-Type"), ";", 2)[0]))
+	if contentType == "text/event-stream" && w.max > 0 {
+		if w.capture == nil {
+			w.capture = helper.NewTraceCapture(w.max - 1)
+		}
+		w.capture.Write(data[:n])
+		return n, err
+	}
 	isText := strings.HasPrefix(contentType, "text/") || contentType == "application/json" ||
 		contentType == "application/x-ndjson" || contentType == "application/json-seq" || strings.HasSuffix(contentType, "+json")
-	if isText && w.max > 0 && w.body.Len() < w.max {
-		end := w.max - w.body.Len()
+	limit := w.max
+	if w.rawMax > 0 {
+		limit = w.rawMax + 1
+	}
+	if isText && w.max > 0 && w.body.Len() < limit {
+		end := limit - w.body.Len()
 		if end > n {
 			end = n
 		}

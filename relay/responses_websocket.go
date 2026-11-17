@@ -214,6 +214,16 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 
 func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState, create responsesWSCreateRequest) (apiErr *types.NewAPIError) {
 	modelName := create.Request.Model
+	startedAt := time.Now()
+	common.SetContextKey(c, appconstant.ContextKeyRequestStartTime, startedAt)
+	traceInput := ""
+	traceInputTruncated := false
+	if common.LLMTraceEnabled && common.LLMTraceMaxInputBytes > 0 {
+		traceInput, traceInputTruncated = helper.TraceInput(create.Body, common.LLMTraceMaxInputBytes)
+	}
+	traceOutput := helper.NewTraceCapture(common.LLMTraceMaxOutputBytes)
+	traceSessionID, traceTurnID := helper.TraceIdentity(c.Request.Header, create.Body[:min(len(create.Body), helper.TraceProcessingLimit(common.LLMTraceMaxInputBytes))])
+	var streamErr error
 	var info *relaycommon.RelayInfo
 	billingPrepared := false
 	defer func() {
@@ -224,6 +234,52 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if info != nil && billingPrepared {
 			apiErr = RefundFailedRequestBilling(c, info, apiErr)
 		}
+		var traceErr error
+		statusCode := http.StatusOK
+		if apiErr != nil {
+			traceErr = apiErr
+			statusCode = apiErr.StatusCode
+			if statusCode < http.StatusBadRequest {
+				statusCode = http.StatusInternalServerError
+			}
+		} else if streamErr != nil {
+			traceErr = streamErr
+		} else if info != nil && info.StreamStatus != nil &&
+			(!info.StreamStatus.IsNormalEnd() || info.StreamStatus.HasErrors()) {
+			traceErr = errors.New("stream failed")
+		}
+		system := appconstant.ChannelTypeNames[common.GetContextKeyInt(c, appconstant.ContextKeyChannelType)]
+		firstResponseAt := time.Time{}
+		streamEndReason := ""
+		if info != nil && info.StreamStatus != nil {
+			streamEndReason = string(info.StreamStatus.EndReason)
+			if apiErr == nil && info.StreamStatus.EndError != nil {
+				traceErr = info.StreamStatus.EndError
+			}
+		}
+		if info != nil && info.HasSendResponse() {
+			firstResponseAt = info.FirstResponseTime
+		}
+		appmodel.RecordTrace(appmodel.TraceParams{
+			StreamEndReason: streamEndReason,
+			InputTruncated:  traceInputTruncated,
+			SessionID:       traceSessionID,
+			TurnID:          traceTurnID,
+			RequestID:       c.GetString(common.RequestIdKey),
+			Path:            c.Request.URL.Path,
+			System:          system,
+			ClientProtocol:  string(types.RelayFormatOpenAIResponses),
+			Input:           traceInput,
+			Output:          traceOutput.Output(),
+			Model:           modelName,
+			Error:           traceErr,
+			StartedAt:       startedAt,
+			StatusCode:      statusCode,
+			TraceParent:     c.GetHeader("traceparent"),
+			TraceState:      c.GetHeader("tracestate"),
+			IsStream:        true,
+			FirstResponseAt: firstResponseAt,
+		})
 	}()
 	if modelName == "" {
 		return newResponsesWSInvalidRequestError(errors.New("model is required"))
@@ -235,7 +291,6 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		return apiErr
 	}
 	common.SetContextKey(c, appconstant.ContextKeyOriginalModel, modelName)
-	common.SetContextKey(c, appconstant.ContextKeyRequestStartTime, time.Now())
 	service.GetChannelConstraints(c).AddFilter(appdto.ChannelFilter{Kind: appdto.FilterRequestPath, RequestPath: c.Request.URL.Path})
 
 	if s.lockedChannelID != 0 {
@@ -349,6 +404,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			idle.Reset(timeout)
 			if incoming.err != nil {
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, incoming.err)
+				streamErr = incoming.err
 				state.closeAfter = true
 				ConsumeResponsesQuota(c, info, accumulator.Finish())
 				return nil
@@ -375,17 +431,27 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					if rejection.Error == nil {
 						rejection.Error = &types.OpenAIError{Message: event.Message, Type: "invalid_request_error", Code: event.Code}
 					}
-					return types.WithOpenAIError(*rejection.Error, rejection.Status, types.ErrOptionWithSkipRetry())
+					apiErr = types.WithOpenAIError(*rejection.Error, rejection.Status, types.ErrOptionWithSkipRetry())
+				} else {
+					if strings.HasPrefix(event.Type, "response.") {
+						accepted = true
+					}
+					accumulator.Observe(&event)
 				}
-				if strings.HasPrefix(event.Type, "response.") {
-					accepted = true
-				}
-				accumulator.Observe(&event)
+			}
+			if common.LLMTraceEnabled && common.LLMTraceMaxOutputBytes > 0 {
+				traceOutput.Observe(incoming.body)
+			}
+			if apiErr != nil {
+				return apiErr
 			}
 			switch event.Type {
 			case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
 				if event.Response != nil {
 					s.lastResponseID = event.Response.ID
+				}
+				if event.Type != "response.completed" && event.Type != "response.done" {
+					streamErr = errors.New(event.Type)
 				}
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 				state.terminal = &incoming
@@ -411,11 +477,13 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			}
 		case <-idle.C:
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, context.DeadlineExceeded)
+			streamErr = context.DeadlineExceeded
 			state.closeAfter = true
 			ConsumeResponsesQuota(c, info, accumulator.Finish())
 			return nil
 		case <-s.ctx.Done():
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, s.ctx.Err())
+			streamErr = s.ctx.Err()
 			ConsumeResponsesQuota(c, info, accumulator.Finish())
 			return nil
 		}

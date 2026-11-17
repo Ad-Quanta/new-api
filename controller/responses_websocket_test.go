@@ -357,7 +357,7 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 		"group_ratio_setting.group_ratio": `{"default":1}`,
 		"perf_metrics_setting.enabled":    "true",
 	}))
-	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Log{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Log{}, &model.Trace{}))
 	require.NoError(t, model.DB.Model(user).Updates(map[string]any{"quota": 100000, "setting": `{"billing_preference":"wallet_only"}`}).Error)
 	require.NoError(t, model.DB.Model(token).Update("remain_quota", 3000).Error)
 
@@ -431,6 +431,9 @@ func assertResponsesWSAccounting(t *testing.T, fixture *responsesWSBillingTest, 
 }
 
 func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
+	previousTraceEnabled := common.LLMTraceEnabled
+	common.LLMTraceEnabled = true
+	t.Cleanup(func() { common.LLMTraceEnabled = previousTraceEnabled })
 	type upstreamRequest struct {
 		Authorization      string
 		Type               string `json:"type"`
@@ -516,6 +519,19 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 		assert.Equal(t, fmt.Sprintf("responses-ws-billing-ws-%d", index), logs[index].RequestId)
 		assert.Equal(t, 1000, logs[index].PromptTokens)
 		assert.Equal(t, 10, logs[index].CompletionTokens)
+	}
+	var traces []model.Trace
+	require.NoError(t, model.LOG_DB.Order("request_id").Find(&traces).Error)
+	require.Len(t, traces, 2)
+	for index, trace := range traces {
+		assert.Equal(t, fmt.Sprintf("responses-ws-billing-ws-%d", index), trace.RequestID)
+		assert.Equal(t, "responses", trace.Operation)
+		assert.Equal(t, "openai", trace.Provider)
+		assert.Equal(t, "ws-billing", trace.Model)
+		assert.Equal(t, "OK", trace.Status)
+		assert.True(t, trace.IsStream)
+		assert.Contains(t, trace.Input, []string{"first", "second"}[index])
+		assert.Contains(t, trace.Output, fmt.Sprintf(`"id":"resp_%d"`, index+1))
 	}
 	require.NoError(t, model.DB.First(token, token.Id).Error)
 	require.NoError(t, model.DB.First(user, user.Id).Error)

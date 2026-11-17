@@ -477,7 +477,6 @@ CREATE TABLE IF NOT EXISTS traces (
 	trace_id String DEFAULT '',
 	span_id String DEFAULT '',
 	parent_span_id String DEFAULT '',
-	trace_state String DEFAULT '',
 	trace_flags UInt8 DEFAULT 0,
 	operation String DEFAULT '',
 	provider String DEFAULT '',
@@ -486,7 +485,6 @@ CREATE TABLE IF NOT EXISTS traces (
 	status_code String DEFAULT '',
 	status_message String DEFAULT '',
 	kind String DEFAULT '',
-	error String DEFAULT '',
 	started_at Int64 DEFAULT 0,
 	ended_at Int64 DEFAULT 0,
 	duration Int64 DEFAULT 0,
@@ -496,11 +494,6 @@ CREATE TABLE IF NOT EXISTS traces (
 	input String DEFAULT '',
 	output String DEFAULT '',
 	attributes String DEFAULT '',
-	events String DEFAULT '[]',
-	links String DEFAULT '[]',
-	dropped_attributes_count Int32 DEFAULT 0,
-	dropped_events_count Int32 DEFAULT 0,
-	dropped_links_count Int32 DEFAULT 0,
 	created_at Int64 DEFAULT 0
 )
 ENGINE = MergeTree()
