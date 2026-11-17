@@ -99,6 +99,12 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	if isCompact {
 		return request, nil
 	}
+	if request.Reasoning != nil {
+		request.Reasoning.Summary = ""
+		if request.Reasoning.Effort == "" && request.Reasoning.Mode == nil && request.Reasoning.Context == nil {
+			request.Reasoning = nil
+		}
+	}
 	// codex: store must be false
 	request.Store = json.RawMessage("false")
 	// rm max_output_tokens
