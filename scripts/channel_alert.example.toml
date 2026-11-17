@@ -15,16 +15,24 @@ database = "ods"
 table = "logs"
 
 [report]
-# 常规检查窗口：窗口内没有报错就不推送
-window_seconds = 600
-# 整点小时汇总的统计跨度
-hourly_seconds = 3600
+# Query and push the latest 30 minutes on every run
+window_seconds = 1800
 # 单次最多统计多少条最新日志，突发流量时给查询封顶
 max_rows = 5000
 # 脚本连续失败多少次后推送「自身异常」告警
 failure_threshold = 3
 # 「自身异常」告警的静默期
 failure_silence_seconds = 1800
+# Alert when a channel reaches both zero-token thresholds in the 30-minute window
+zero_token_min = 20
+zero_token_ratio = 0.15
+
+# Optional: fetch channel names with an administrator PAT holding channel:read
+# Cached or manual names are used when the API is unavailable
+[new_api]
+base_url = "http://127.0.0.1:3000"
+access_token = "REPLACE_ME"
+channel_cache_seconds = 1800
 
 [dingtalk]
 # 钉钉群机器人 webhook（安全设置选「自定义关键词」，关键词填 中转站）
@@ -33,7 +41,7 @@ keyword = "中转站"
 # 如果安全设置改用「加签」，把密钥填在这里；用关键词则留空
 secret = ""
 
-# 渠道 ID 到名称的映射。不填会显示 #ID。
+# Manual channel-name fallback. Unknown channels are shown as 未知渠道（#ID）.
 [channel_names]
 # 29 = "SuperToken"
 # 26 = "某供应商"

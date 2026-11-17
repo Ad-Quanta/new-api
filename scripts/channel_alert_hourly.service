@@ -1,7 +1,0 @@
-[Unit]
-Description=new-api 渠道报错小时汇总（无报错也发）
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/python3 /data/stacks/new-api/channel_alert.py --config /data/stacks/new-api/channel_alert.toml --hourly

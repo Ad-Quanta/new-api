@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""new-api 渠道报错汇总：按渠道统计 ClickHouse 日志，有报错推钉钉。
-
-两种模式：
-  默认      统计最近一个窗口，没有报错就不发
-  --hourly  统计最近一小时，无论有没有报错都发，兼作心跳
+"""new-api 渠道半小时汇总：按渠道统计 ClickHouse 日志并推送钉钉。
 
 只读。不写 new-api 数据库，不碰容器，不发任何处置动作。
 """
@@ -26,19 +22,23 @@ WHITESPACE_RE = re.compile(r"\s+")
 MAX_ERROR_TEXT = 60
 LOG_TYPE_CONSUME = 2
 LOG_TYPE_ERROR = 5
-MAX_ERROR_TYPES = 5
-MAX_MODELS_PER_ERROR = 3
-MAX_CHANNELS = 5
+MAX_ERROR_TYPES = 2
+MAX_MODELS_PER_ERROR = 2
+MAX_CHANNELS = 3
+MAX_ZERO_CHANNELS = 3
+DEFAULT_ZERO_TOKEN_MIN = 20
+DEFAULT_ZERO_TOKEN_RATIO = 0.15
+DEFAULT_CHANNEL_CACHE_SECONDS = 1800
 
 
 def load_config(path):
     if not os.path.exists(path):
-        raise RuntimeError("配置文件不存在：{}".format(path))
+        raise RuntimeError("Configuration file does not exist: {}".format(path))
     try:
         with open(path, "rb") as handle:
             return tomllib.load(handle)
     except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise RuntimeError("配置文件读取失败：{}".format(exc)) from exc
+        raise RuntimeError("Failed to read configuration: {}".format(exc)) from exc
 
 
 def now_text():
@@ -62,7 +62,8 @@ def clickhouse_query(cfg, sql):
 def fetch_logs(cfg, since, max_rows):
     """取窗口内最新的一批日志，条数由 max_rows 封顶，避免突发流量把查询拖垮。"""
     sql = (
-        "SELECT channel_id, type, if(type = {error_type}, content, ''), model_name "
+        "SELECT channel_id, type, if(type = {error_type}, content, ''), model_name, "
+        "quota, prompt_tokens, completion_tokens "
         "FROM {table} "
         "WHERE created_at >= {since} AND type IN ({consume_type}, {error_type}) "
         "ORDER BY created_at DESC "
@@ -79,19 +80,51 @@ def fetch_logs(cfg, since, max_rows):
 
 
 def summarize_logs(rows):
-    """归总成每渠道的 errs/oks，以及「错误内容 -> 模型 -> 次数」的分布。"""
-    stats, breakdown = {}, {}
-    for channel_id, log_type, content, model_name in rows:
-        item = stats.setdefault(channel_id, {"errs": 0, "oks": 0})
+    """归总每渠道的 errs/oks/零 Token 数，以及错误和零 Token 的模型分布。"""
+    stats, breakdown, zero_models = {}, {}, {}
+    for channel_id, log_type, content, model_name, quota, prompt_tokens, completion_tokens in rows:
+        item = stats.setdefault(channel_id, {"errs": 0, "oks": 0, "zts": 0})
         if log_type != LOG_TYPE_ERROR:
             item["oks"] += 1
+            if quota == 0 and prompt_tokens == 0 and completion_tokens == 0:
+                item["zts"] += 1
+                models = zero_models.setdefault(channel_id, {})
+                model = model_name or "(未知模型)"
+                models[model] = models.get(model, 0) + 1
             continue
         item["errs"] += 1
         label = describe_error(content)
         models = breakdown.setdefault(channel_id, {}).setdefault(label, {})
         model = model_name or "(未知模型)"
         models[model] = models.get(model, 0) + 1
-    return stats, breakdown
+    return stats, breakdown, zero_models
+
+
+def collect_zero_token(cfg, stats, zero_models):
+    """Return channels that meet both zero-token thresholds."""
+    report = cfg["report"]
+    min_count = int(report.get("zero_token_min", DEFAULT_ZERO_TOKEN_MIN))
+    min_ratio = float(report.get("zero_token_ratio", DEFAULT_ZERO_TOKEN_RATIO))
+    entries = []
+    for channel_id, item in stats.items():
+        count = item["zts"]
+        total = item["oks"]
+        if count <= 0 or total <= 0:
+            continue
+        ratio = count / total
+        if count < min_count or ratio < min_ratio:
+            continue
+        entries.append(
+            {
+                "channel_id": channel_id,
+                "count": count,
+                "total": total,
+                "ratio": ratio,
+                "models": zero_models.get(channel_id, {}),
+            }
+        )
+    entries.sort(key=lambda entry: entry["count"], reverse=True)
+    return entries
 
 
 def describe_error(content):
@@ -109,62 +142,157 @@ def describe_error(content):
     return status, detail or "无详细信息"
 
 
-def channel_label(cfg, channel_id):
-    name = cfg.get("channel_names", {}).get(str(channel_id))
-    return name or "#{}".format(channel_id)
+def fetch_channel_names(cfg):
+    new_api = cfg["new_api"]
+    page = 1
+    page_size = 100
+    names = {}
+    while True:
+        query = urllib.parse.urlencode({"p": page, "page_size": page_size})
+        url = "{}/api/channel/?{}".format(new_api["base_url"].rstrip("/"), query)
+        request = urllib.request.Request(url, method="GET")
+        request.add_header("Authorization", "Bearer {}".format(new_api["access_token"]))
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        if not payload.get("success"):
+            raise RuntimeError("new-api channel lookup failed: {}".format(payload.get("message", "unknown error")))
+        data = payload.get("data") or {}
+        items = data.get("items") or []
+        for channel in items:
+            name = str(channel.get("name") or "").strip()
+            if name:
+                names[str(channel["id"])] = name
+        total = int(data.get("total") or 0)
+        if not items or page * page_size >= total:
+            return names
+        page += 1
 
 
-def build_card(cfg, since, now, stats, breakdown, errs, oks, hourly):
+def get_channel_names(cfg, now, dry_run):
+    names = {str(key): str(value) for key, value in cfg.get("channel_names", {}).items()}
+    if "new_api" not in cfg:
+        return names
+
+    health = load_health(cfg["health_file"])
+    cached = health.get("channel_names")
+    cached = cached if isinstance(cached, dict) else {}
+    cached = {str(key): str(value) for key, value in cached.items()}
+    cache_seconds = int(cfg["new_api"].get("channel_cache_seconds", DEFAULT_CHANNEL_CACHE_SECONDS))
+    if cached and now - health_int(health, "channel_names_updated_at") < cache_seconds:
+        names.update(cached)
+        return names
+
+    try:
+        fetched = fetch_channel_names(cfg)
+        names.update(fetched)
+        health["channel_names"] = fetched
+        health["channel_names_updated_at"] = now
+        if not dry_run:
+            save_health(cfg["health_file"], health)
+    except Exception as exc:
+        print("Channel name lookup failed; using cached or manual names: {}".format(exc))
+        names.update(cached)
+    return names
+
+
+def channel_label(channel_names, channel_id):
+    name = channel_names.get(str(channel_id), "未知渠道")
+    return "{}（#{}）".format(name, channel_id)
+
+
+def build_card(channel_names, since, now, stats, breakdown, zero, errs, oks):
     total = errs + oks
     span = "{}–{}".format(clock_text(since), clock_text(now))
-    if hourly:
-        title = "中转站小时汇总 {}".format(span)
-        heading = "📊 中转站小时汇总 · {}".format(span)
+    zero_total = sum(item["zts"] for item in stats.values())
+    if total == 0:
+        title = "⚪ 中转站暂无数据 {}".format(span)
+        heading = "### ⚪ 中转站暂无数据"
+    elif errs:
+        title = "🔴 中转站异常 {}".format(span)
+        heading = "### 🔴 中转站异常"
+    elif zero:
+        title = "🟠 中转站零 Token 预警 {}".format(span)
+        heading = "### 🟠 中转站零 Token 预警"
     else:
-        title = "中转站报错 {}".format(span)
-        heading = "🔴 中转站报错 · {}".format(span)
+        title = "🟢 中转站运行正常 {}".format(span)
+        heading = "### 🟢 中转站运行正常"
 
+    blocks = [heading, "**{}**".format(span), "---"]
+    if total == 0:
+        blocks.extend(["**请求 0**", "> 最近半小时没有消费或错误日志"])
+        return title, "\n\n".join(blocks)
+
+    failure_text = "**请求 {:,}　失败 {:,}".format(total, errs)
     if errs:
-        summary = "请求 {} · 报错 {} · 报错率 {:.1f}%".format(total, errs, errs / total * 100)
-    else:
-        summary = "请求 {} · 无报错".format(total)
+        failure_text += "（{:.1f}%）".format(errs / total * 100)
+    failure_text += "**"
+    zero_text = "**零 Token 成功 {:,}".format(zero_total)
+    if zero_total and oks:
+        zero_text += "（占成功 {:.1f}%）".format(zero_total / oks * 100)
+    zero_text += "**"
+    blocks.extend([failure_text, zero_text])
 
     ranked = sorted(
         (entry for entry in stats.items() if entry[1]["errs"] > 0),
         key=lambda entry: entry[1]["errs"],
         reverse=True,
     )
-    blocks = [heading, summary]
-    for channel_id, item in ranked[:MAX_CHANNELS]:
+    if ranked:
+        blocks.append("**渠道报错 Top {}**".format(min(len(ranked), MAX_CHANNELS)))
+    for index, (channel_id, item) in enumerate(ranked[:MAX_CHANNELS], 1):
         channel_total = item["errs"] + item["oks"]
         block = [
-            "**渠道 {}** — {} 请求 / {} 报错（{:.1f}%）".format(
-                channel_label(cfg, channel_id),
-                channel_total,
-                item["errs"],
-                item["errs"] / channel_total * 100,
-            )
+            "**{}. {}**".format(index, channel_label(channel_names, channel_id)),
+            "失败 **{} / {}（{:.1f}%）**".format(
+                item["errs"], channel_total, item["errs"] / channel_total * 100
+            ),
         ]
         by_label = breakdown.get(channel_id, {})
         ordered = sorted(by_label.items(), key=lambda entry: sum(entry[1].values()), reverse=True)
-        for (status, detail), models in ordered[:MAX_ERROR_TYPES]:
-            count = sum(models.values())
+        visible = ordered[:MAX_ERROR_TYPES]
+        block.append(
+            " · ".join(
+                "`{} {} ×{}`".format(status, detail, sum(models.values()))
+                for (status, detail), models in visible
+            )
+        )
+        models = {}
+        for _, error_models in visible:
+            for model, count in error_models.items():
+                models[model] = models.get(model, 0) + count
+        if models:
             model_text = "、".join(sorted(models, key=models.get, reverse=True)[:MAX_MODELS_PER_ERROR])
-            block.append("　**错误码**：{} ×{}".format(status, count))
-            block.append("　　**模型**：{}".format(model_text))
-            block.append("　　**错误说明**：{}".format(detail))
+            block.append("模型：{}".format(model_text))
         if len(ordered) > MAX_ERROR_TYPES:
-            block.append("　　另有 {} 类报错已折叠".format(len(ordered) - MAX_ERROR_TYPES))
-        blocks.append(block)
+            block.append("另有 {} 类错误未展开".format(len(ordered) - MAX_ERROR_TYPES))
+        blocks.append("  \n".join(block))
 
     if len(ranked) > MAX_CHANNELS:
-        blocks.append("另有 {} 个渠道报错未列出".format(len(ranked) - MAX_CHANNELS))
+        blocks.append("> 另有 {} 个报错渠道未展开".format(len(ranked) - MAX_CHANNELS))
 
-    text = "\n\n".join(
-        block if isinstance(block, str) else "  \n".join(block)
-        for block in blocks
-    )
-    return title, text
+    if zero:
+        blocks.append("**零 Token 异常渠道 Top {}**".format(min(len(zero), MAX_ZERO_CHANNELS)))
+        for entry in zero[:MAX_ZERO_CHANNELS]:
+            block = [
+                "**{}**".format(channel_label(channel_names, entry["channel_id"])),
+                "零 Token **{} / {}（{:.1f}%）**".format(
+                    entry["count"], entry["total"], entry["ratio"] * 100
+                ),
+            ]
+            models = entry["models"]
+            if models:
+                model_text = "、".join(
+                    sorted(models, key=models.get, reverse=True)[:MAX_MODELS_PER_ERROR]
+                )
+                block.append("模型：{}".format(model_text))
+            blocks.append("  \n".join(block))
+        if len(zero) > MAX_ZERO_CHANNELS:
+            blocks.append("> 另有 {} 个零 Token 渠道未展开".format(len(zero) - MAX_ZERO_CHANNELS))
+
+    if not errs and not zero:
+        blocks.append("> 最近半小时未发现异常")
+
+    return title, "\n\n".join(blocks)
 
 
 def dingtalk_send(cfg, title, text):
@@ -192,38 +320,34 @@ def dingtalk_send(cfg, title, text):
     with urllib.request.urlopen(request, timeout=15) as response:
         body = json.loads(response.read().decode("utf-8"))
     if body.get("errcode") != 0:
-        raise RuntimeError("钉钉发送失败: {}".format(body))
+        raise RuntimeError("DingTalk send failed: {}".format(body))
     return body
 
 
 def emit(cfg, dry_run, title, text):
     keyword = cfg["dingtalk"].get("keyword", "")
     if keyword and keyword not in title and keyword not in text:
-        raise RuntimeError("消息不含钉钉关键词「{}」，会被拒收".format(keyword))
+        raise RuntimeError("DingTalk keyword is missing from the message: {}".format(keyword))
     if dry_run:
         print("=" * 60)
         print("[DRY-RUN] {}".format(title))
         print(text)
         return
     dingtalk_send(cfg, title, text)
-    print("已发送：{}".format(title))
+    print("Sent: {}".format(title))
 
 
-def run(cfg, hourly, dry_run):
+def run(cfg, dry_run):
     report = cfg["report"]
-    seconds = report["hourly_seconds"] if hourly else report["window_seconds"]
     now = int(time.time())
-    since = now - seconds
+    since = now - report["window_seconds"]
 
-    stats, breakdown = summarize_logs(fetch_logs(cfg, since, report["max_rows"]))
+    stats, breakdown, zero_models = summarize_logs(fetch_logs(cfg, since, report["max_rows"]))
     errs = sum(item["errs"] for item in stats.values())
     oks = sum(item["oks"] for item in stats.values())
-
-    if not hourly and errs == 0:
-        print("窗口内 {} 次请求，无报错，不发送".format(oks))
-        return
-
-    title, text = build_card(cfg, since, now, stats, breakdown, errs, oks, hourly)
+    zero = collect_zero_token(cfg, stats, zero_models)
+    channel_names = get_channel_names(cfg, now, dry_run) if errs + oks else {}
+    title, text = build_card(channel_names, since, now, stats, breakdown, zero, errs, oks)
     emit(cfg, dry_run, title, text)
 
 
@@ -234,10 +358,10 @@ def load_health(path):
     except FileNotFoundError:
         return {"consecutive_failures": 0, "last_alert": 0}
     except (OSError, ValueError) as exc:
-        print("health 文件不可用，已重置：{}".format(exc))
+        print("Health file is unavailable; resetting it: {}".format(exc))
         return {"consecutive_failures": 0, "last_alert": 0}
     if not isinstance(health, dict):
-        print("health 文件格式异常，已重置")
+        print("Health file has an invalid format; resetting it")
         return {"consecutive_failures": 0, "last_alert": 0}
     return health
 
@@ -269,7 +393,7 @@ def report_failure(cfg, dry_run, exc):
     ):
         text = "\n".join(
             [
-                "### ⚠️ 中转站报错脚本自身异常",
+                "### ⚠️ 中转站监控自身异常",
                 "",
                 "脚本已连续 **{}** 次运行失败，报错汇总可能已经中断。".format(failures),
                 "",
@@ -279,30 +403,25 @@ def report_failure(cfg, dry_run, exc):
             ]
         )
         try:
-            emit(cfg, dry_run, "中转站报错脚本自身异常", text)
+            emit(cfg, dry_run, "中转站监控自身异常", text)
             health["last_alert"] = now
         except Exception as alert_exc:
-            print("自身异常告警发送失败：{}".format(alert_exc))
+            print("Failed to send self-monitoring alert: {}".format(alert_exc))
 
     if not dry_run:
         try:
             save_health(cfg["health_file"], health)
         except OSError as save_exc:
-            print("health 文件写入失败：{}".format(save_exc))
+            print("Failed to write health file: {}".format(save_exc))
 
 
 def main():
-    parser = argparse.ArgumentParser(description="new-api 渠道报错钉钉汇总")
+    parser = argparse.ArgumentParser(description="new-api 渠道半小时钉钉汇总")
     parser.add_argument(
         "-c",
         "--config",
         default="/data/stacks/new-api/channel_alert.toml",
         help="配置文件路径",
-    )
-    parser.add_argument(
-        "--hourly",
-        action="store_true",
-        help="小时汇总模式，没有报错也发送",
     )
     parser.add_argument(
         "--dry-run",
@@ -313,17 +432,17 @@ def main():
     cfg = None
     try:
         cfg = load_config(args.config)
-        run(cfg, args.hourly, args.dry_run)
+        run(cfg, args.dry_run)
     except Exception as exc:
         if cfg is None:
             raise SystemExit(
-                "配置加载失败，无法读取钉钉 webhook，告警未发送：{}".format(exc)
+                "Configuration loading failed; cannot read DingTalk webhook: {}".format(exc)
             )
         try:
             report_failure(cfg, args.dry_run, exc)
         except Exception as alert_exc:
-            print("自身异常告警发送失败：{}".format(alert_exc))
-        raise SystemExit("报错汇总脚本运行失败：{}".format(exc))
+            print("Failed to send self-monitoring alert: {}".format(alert_exc))
+        raise SystemExit("Channel alert script failed: {}".format(exc))
     if not args.dry_run:
         health = load_health(cfg["health_file"])
         health["consecutive_failures"] = 0
