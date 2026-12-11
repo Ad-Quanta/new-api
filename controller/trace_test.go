@@ -262,8 +262,10 @@ func TestTraceErrorAndOmissionMarkers(t *testing.T) {
 	capture := helper.NewTraceCapture(1024)
 	capture.Observe([]byte(`{"error":{"type":"upstream_error","message":"failed"}}`))
 	capture.Observe([]byte(`[DONE]`))
-	assert.False(t, gjson.Get(capture.Output(), "complete").Bool())
-	assert.Equal(t, "upstream_error", gjson.Get(capture.Output(), "blocks.0.error.type").String())
+	output := capture.Output()
+	assert.False(t, gjson.Get(output, "complete").Bool())
+	assert.Equal(t, "upstream_error", gjson.Get(output, "blocks.0.error.type").String())
+	assert.NotContains(t, output, "failed")
 	for _, args := range []string{`{"_trace_omitted":"tool_payload","bytes":"SECRET"}`, `{"_trace_omitted":"tool_payload","bytes":2,"secret":"SECRET"}`} {
 		input, _ := helper.TraceInput([]byte(`{"input":[{"type":"function_call","arguments":`+args+`}]}`), 1024)
 		assert.NotContains(t, input, "SECRET")
@@ -298,6 +300,15 @@ func TestTraceOversizedInputRetainsUserMessage(t *testing.T) {
 	assert.True(t, gjson.Valid(input))
 	assert.LessOrEqual(t, len(input), limit)
 	assert.Equal(t, "RETURNED_QUESTION", gjson.Get(input, "input.0.content.0.text").String())
+}
+
+func TestTraceOversizedInputFiltersUserToolPayload(t *testing.T) {
+	body := []byte(`{"instructions":"` + strings.Repeat("x", helper.TraceProcessingLimit(512)+1) + `","messages":[{"role":"user","id":9007199254740993,"content":[{"type":"tool_result","content":"SECRET_TOOL_RESULT"},{"type":"text","text":"visible"}]}]}`)
+	input, truncated := helper.TraceInput(body, 512)
+	require.True(t, truncated)
+	assert.NotContains(t, input, "SECRET_TOOL_RESULT")
+	assert.Contains(t, input, "visible")
+	assert.Equal(t, "9007199254740993", gjson.Get(input, "messages.0.id").Raw)
 }
 
 func TestTraceCaptureBudgetDoesNotAffectForwarding(t *testing.T) {

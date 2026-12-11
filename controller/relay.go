@@ -314,7 +314,7 @@ func (w *traceResponseWriter) Write(data []byte) (int, error) {
 		if w.capture == nil {
 			w.capture = helper.NewTraceCapture(w.max - 1)
 		}
-		w.capture.Write(data[:n])
+		w.capture.Write(data)
 		return n, err
 	}
 	isText := strings.HasPrefix(contentType, "text/") || contentType == "application/json" ||
@@ -325,8 +325,8 @@ func (w *traceResponseWriter) Write(data []byte) (int, error) {
 	}
 	if isText && w.max > 0 && w.body.Len() < limit {
 		end := limit - w.body.Len()
-		if end > n {
-			end = n
+		if end > len(data) {
+			end = len(data)
 		}
 		_, _ = w.body.Write(data[:end])
 	}

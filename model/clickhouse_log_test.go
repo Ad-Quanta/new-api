@@ -107,6 +107,11 @@ func TestClickHouseCreateTableHasTTL(t *testing.T) {
 	assert.False(t, clickHouseCreateTableHasTTL("CREATE TABLE logs (...)\nORDER BY (created_at, request_id)"))
 }
 
+func TestClickHouseCreateTableIsDistributed(t *testing.T) {
+	assert.True(t, clickHouseCreateTableIsDistributed("CREATE TABLE logs (...) ENGINE = Distributed('warehouse', 'ods', 'logs_local', cityHash64(created_at, request_id))"))
+	assert.False(t, clickHouseCreateTableIsDistributed("CREATE TABLE logs (...) ENGINE = MergeTree()"))
+}
+
 func TestClickHouseLogOrder(t *testing.T) {
 	assert.Equal(t, "created_at desc, request_id desc", clickHouseLogOrder(""))
 	assert.Equal(t, "logs.created_at desc, logs.request_id desc", clickHouseLogOrder("logs."))

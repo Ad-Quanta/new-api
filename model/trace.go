@@ -5,17 +5,18 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/tidwall/gjson"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
@@ -67,6 +68,30 @@ type TraceParams struct {
 	IsStream        bool
 	FirstResponseAt time.Time
 	StreamEndReason string
+}
+
+const (
+	traceWriteQueueSize = 1024
+	traceWriteWorkers   = 4
+	traceWriteTimeout   = time.Second
+)
+
+var traceWrites = make(chan *Trace, traceWriteQueueSize)
+
+var traceWriterOnce sync.Once
+
+func startTraceWriter() {
+	traceWriterOnce.Do(func() {
+		for range traceWriteWorkers {
+			gopool.Go(func() {
+				for row := range traceWrites {
+					ctx, cancel := context.WithTimeout(context.Background(), traceWriteTimeout)
+					_ = LOG_DB.WithContext(ctx).Create(row).Error
+					cancel()
+				}
+			})
+		}
+	})
 }
 
 func newTraceID() (string, bool) {
@@ -300,8 +325,10 @@ func RecordTrace(params TraceParams) {
 		IsStream: params.IsStream, SessionID: sessionID, TurnID: turnID, Input: input, Output: output,
 		CreatedAt: endedAt.Unix(), Attributes: common.MapToJsonStr(attributes),
 	}
-	if err := LOG_DB.Create(row).Error; err != nil {
-		common.SysError(fmt.Sprintf("failed to record trace: %s", err.Error()))
+	startTraceWriter()
+	select {
+	case traceWrites <- row:
+	default:
 	}
 }
 

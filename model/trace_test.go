@@ -77,7 +77,9 @@ func TestRecordTrace(t *testing.T) {
 	require.NoError(t, LOG_DB.Exec("DELETE FROM traces").Error)
 	RecordTrace(TraceParams{RequestID: "req-1", Path: "/v1/chat/completions", System: "openai", Model: "gpt", Input: `{"session_id":"s1","turn_id":"t1"}`, StartedAt: time.Now().Add(-time.Second), StatusCode: 200})
 	var row Trace
-	require.NoError(t, LOG_DB.First(&row, "request_id = ?", "req-1").Error)
+	require.Eventually(t, func() bool {
+		return LOG_DB.First(&row, "request_id = ?", "req-1").Error == nil
+	}, time.Second, 10*time.Millisecond)
 	assert.Equal(t, "chat", row.Operation)
 	assert.Equal(t, "s1", row.SessionID)
 	assert.Equal(t, "t1", row.TurnID)
@@ -87,14 +89,18 @@ func TestRecordTrace(t *testing.T) {
 	common.LLMTraceMaxInputBytes = 0
 	RecordTrace(TraceParams{RequestID: "req-identity", SessionID: "session-from-header", TurnID: "turn-from-metadata", Output: `{"blocks":[],"complete":false,"truncated":true}`, StatusCode: 200})
 	var identity Trace
-	require.NoError(t, LOG_DB.First(&identity, "request_id = ?", "req-identity").Error)
+	require.Eventually(t, func() bool {
+		return LOG_DB.First(&identity, "request_id = ?", "req-identity").Error == nil
+	}, time.Second, 10*time.Millisecond)
 	assert.Equal(t, "session-from-header", identity.SessionID)
 	assert.Equal(t, "turn-from-metadata", identity.TurnID)
 	assert.Empty(t, identity.Input)
 	assert.Contains(t, identity.Attributes, `"output_truncated":true`)
 	RecordTrace(TraceParams{RequestID: "req-error", Error: context.Canceled, StreamEndReason: "client_gone", StatusCode: 200, Output: `{"blocks":[],"complete":true,"omitted":true,"truncated":false}`})
 	var failed Trace
-	require.NoError(t, LOG_DB.First(&failed, "request_id = ?", "req-error").Error)
+	require.Eventually(t, func() bool {
+		return LOG_DB.First(&failed, "request_id = ?", "req-error").Error == nil
+	}, time.Second, 10*time.Millisecond)
 	assert.Equal(t, "ERROR", failed.Status)
 	assert.Equal(t, "client_gone: client_canceled", failed.StatusMessage)
 	assert.Contains(t, failed.Attributes, `"new_api.error.stage":"client_cancel"`)

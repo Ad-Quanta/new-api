@@ -97,6 +97,32 @@ func cleanTraceContent(value any, tool, literal bool) (any, bool) {
 	return value, false
 }
 
+func traceErrorSummary(value any) any {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return map[string]any{"_trace_omitted": "error_detail"}
+	}
+	if nested, exists := object["error"]; exists {
+		return traceErrorSummary(nested)
+	}
+	summary := make(map[string]any)
+	for _, field := range []string{"id", "type", "code", "param", "status", "status_code"} {
+		item, exists := object[field]
+		if !exists {
+			continue
+		}
+		switch item.(type) {
+		case string, json.Number, bool, nil:
+			summary[field] = item
+		}
+	}
+	if len(summary) == 0 {
+		return map[string]any{"_trace_omitted": "error_detail"}
+	}
+	summary["_trace_omitted"] = "error_detail"
+	return summary
+}
+
 func cleanTraceJSON(body []byte) ([]byte, bool) {
 	if !gjson.ValidBytes(body) {
 		// An incomplete body may end inside binary data. Never save a raw preview.

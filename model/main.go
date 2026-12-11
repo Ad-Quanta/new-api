@@ -502,18 +502,25 @@ ORDER BY (created_at, request_id, trace_id, span_id)%s`, clickHouseLogTTLClause(
 }
 
 func syncClickHouseTTL(table string, ttlDays int) error {
-	expression := clickHouseLogTTLExpression(ttlDays)
-	if expression != "" {
-		return LOG_DB.Exec("ALTER TABLE " + table + " MODIFY TTL " + expression).Error
-	}
 	var createTableSQL string
 	if err := LOG_DB.Raw("SHOW CREATE TABLE " + table).Scan(&createTableSQL).Error; err != nil {
 		return err
+	}
+	if clickHouseCreateTableIsDistributed(createTableSQL) {
+		return nil
+	}
+	expression := clickHouseLogTTLExpression(ttlDays)
+	if expression != "" {
+		return LOG_DB.Exec("ALTER TABLE " + table + " MODIFY TTL " + expression).Error
 	}
 	if !clickHouseCreateTableHasTTL(createTableSQL) {
 		return nil
 	}
 	return LOG_DB.Exec("ALTER TABLE " + table + " REMOVE TTL").Error
+}
+
+func clickHouseCreateTableIsDistributed(createTableSQL string) bool {
+	return strings.Contains(strings.ToUpper(createTableSQL), "ENGINE = DISTRIBUTED")
 }
 
 func clickHouseCreateTableHasTTL(createTableSQL string) bool {

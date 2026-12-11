@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // TraceInput retains recent messages, previewing an oversized last message.
@@ -29,36 +30,8 @@ func TraceInput(body []byte, limit int) (string, bool) {
 	if len(body) <= limit {
 		return string(body), false
 	}
-	for _, field := range []string{"input", "messages", "contents"} {
-		items := gjson.GetBytes(body, field)
-		if !items.IsArray() {
-			continue
-		}
-		values := items.Array()
-		selected := make([]json.RawMessage, 0)
-		used := len(field) + 32
-		for i := len(values) - 1; i >= 0; i-- {
-			if used+len(values[i].Raw)+1 > limit {
-				if len(selected) == 0 {
-					preview := TraceJSONPreview([]byte(values[i].Raw), limit-used-1)
-					if preview != "" {
-						selected = append(selected, json.RawMessage(preview))
-					}
-				}
-				break
-			}
-			selected = append(selected, json.RawMessage(values[i].Raw))
-			used += len(values[i].Raw) + 1
-		}
-		slices.Reverse(selected)
-		result := map[string]any{field: selected, "truncated": true}
-		if filtered {
-			result["_trace_filtered"] = true
-		}
-		encoded, _ := common.Marshal(result)
-		if len(encoded) <= limit {
-			return string(encoded), true
-		}
+	if selected := selectTraceMessages(body, limit, false, filtered); selected != "" {
+		return selected, true
 	}
 	return TraceJSONPreview(body, limit), true
 }
@@ -66,35 +39,77 @@ func TraceInput(body []byte, limit int) (string, bool) {
 // retainUserMessages keeps the most recent user messages available in an
 // oversized request so turn reconstruction still sees the user's input.
 func retainUserMessages(body []byte, limit int) string {
+	return selectTraceMessages(body, limit, true, false)
+}
+
+func selectTraceMessages(body []byte, limit int, userOnly, filtered bool) string {
 	for _, field := range []string{"input", "messages", "contents"} {
-		items := gjson.GetBytes(body, field)
-		if !items.IsArray() {
+		values := gjson.GetBytes(body, field)
+		if !values.IsArray() {
 			continue
 		}
-		values := items.Array()
+		items := values.Array()
 		selected := make([]json.RawMessage, 0)
 		used := len(field) + 32
-		for i := len(values) - 1; i >= 0; i-- {
-			raw := values[i].Raw
-			if values[i].Get("role").String() != "user" || !gjson.Valid(raw) {
+		for i := len(items) - 1; i >= 0; i-- {
+			item := items[i]
+			raw := item.Raw
+			if userOnly && item.Get("role").String() != "user" {
 				continue
 			}
-			if used+len(raw)+1 > limit {
+			if !gjson.Valid(raw) {
 				continue
 			}
-			selected = append(selected, json.RawMessage(raw))
-			used += len(raw) + 1
+			available := limit - used - 1
+			if available <= 0 {
+				break
+			}
+			preview, itemFiltered := raw, false
+			if userOnly || len(raw) > available {
+				preview, itemFiltered = boundedTraceItem([]byte(raw), available)
+				filtered = filtered || itemFiltered
+			}
+			if preview == "" || used+len(preview)+1 > limit {
+				continue
+			}
+			selected = append(selected, json.RawMessage(preview))
+			used += len(preview) + 1
 		}
 		if len(selected) == 0 {
 			continue
 		}
 		slices.Reverse(selected)
-		encoded, err := common.Marshal(map[string]any{field: selected, "truncated": true})
+		result := map[string]any{field: selected, "truncated": true}
+		if filtered {
+			result["_trace_filtered"] = true
+		}
+		encoded, err := common.Marshal(result)
 		if err == nil && len(encoded) <= limit {
 			return string(encoded)
 		}
 	}
 	return ""
+}
+
+func boundedTraceItem(raw []byte, limit int) (string, bool) {
+	if limit <= 0 {
+		return "", false
+	}
+	clean, filtered := cleanTraceJSON(raw)
+	if len(clean) > limit {
+		clean = []byte(TraceJSONPreview(raw, limit))
+	}
+	if len(clean) == 0 {
+		return "", filtered
+	}
+	if !gjson.GetBytes(clean, "_trace_filtered").Bool() {
+		return string(clean), filtered
+	}
+	withoutMarker, err := sjson.DeleteBytes(clean, "_trace_filtered")
+	if err != nil {
+		return string(clean), filtered
+	}
+	return string(withoutMarker), true
 }
 
 // TraceJSONPreview keeps a bounded, explicitly incomplete payload valid JSON.
@@ -310,6 +325,11 @@ func (c *TraceCapture) put(key, field string, value any, appendText bool) {
 		}
 		appendText, c.filtered = false, true
 	}
+	if field == "error" {
+		if marker, ok := value.(map[string]any); ok && marker["_trace_omitted"] != nil {
+			c.filtered = true
+		}
+	}
 	if !appendText {
 		wrapper := map[string]any{"type": block["type"], field: value}
 		_, filtered := cleanTraceContent(wrapper, field == "arguments" || field == "input", false)
@@ -413,7 +433,7 @@ func (c *TraceCapture) observe(data []byte) {
 	typ := r.Get("type").String()
 	if typ == "" && r.Get("error").Exists() && r.Get("error").Type != gjson.Null {
 		c.failed, c.complete = true, false
-		c.put("error", "error", traceJSONValue(r.Get("error")), false)
+		c.put("error", "error", traceErrorSummary(traceJSONValue(r.Get("error"))), false)
 		return
 	}
 	index := r.Get("output_index").String()
@@ -462,7 +482,7 @@ func (c *TraceCapture) observe(data []byte) {
 			c.put("response", "id", traceJSONValue(v), false)
 		}
 		if v := r.Get("response.error"); v.Exists() {
-			c.put("response", "error", traceJSONValue(v), false)
+			c.put("response", "error", traceErrorSummary(traceJSONValue(v)), false)
 		}
 	case "content_block_start":
 		key := r.Get("index").String()
@@ -489,7 +509,7 @@ func (c *TraceCapture) observe(data []byte) {
 	case "error":
 		c.failed = true
 		c.complete = false
-		c.put("error", "error", traceJSONValue(r), false)
+		c.put("error", "error", traceErrorSummary(traceJSONValue(r)), false)
 	default:
 		if feedback := r.Get("promptFeedback"); feedback.Exists() {
 			c.put("response", "prompt_feedback", traceJSONValue(feedback), false)
