@@ -1,0 +1,30 @@
+services:
+  new-api:
+    image: ${NEW_API_IMAGE:?NEW_API_IMAGE is required}
+    container_name: ${NEW_API_CONTAINER_NAME:-new-api}
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ${NEW_API_DATA_DIR:-/data/volumes/new-api}:/data
+      - ${NEW_API_LOG_DIR:-/data/logs/new-api}:/data/logs
+    environment:
+      SQL_DSN: ${SQL_DSN:?SQL_DSN is required}
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET is required}
+      CRYPTO_SECRET: ${CRYPTO_SECRET:?CRYPTO_SECRET is required}
+      TZ: ${TZ:-Asia/Shanghai}
+      BATCH_UPDATE_ENABLED: ${BATCH_UPDATE_ENABLED:-true}
+      ERROR_LOG_ENABLED: ${ERROR_LOG_ENABLED:-true}
+      GLOBAL_API_RATE_LIMIT_ENABLE: ${GLOBAL_API_RATE_LIMIT_ENABLE:-false}
+      CRITICAL_RATE_LIMIT: ${CRITICAL_RATE_LIMIT:-100}
+      PORT: ${PORT:-3005}
+      NODE_NAME: ${NODE_NAME:-new-api-node-1}
+      NODE_TYPE: ${NODE_TYPE:-master}
+      LOG_SQL_DSN: ${LOG_SQL_DSN:?LOG_SQL_DSN is required}
+      OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-false}
+      GENAI_TELEMETRY_ENABLED: ${GENAI_TELEMETRY_ENABLED:-true}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4318}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:?OTEL_EXPORTER_OTLP_HEADERS is required}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-new-api}
+      OTEL_SERVICE_VERSION: ${OTEL_SERVICE_VERSION:-main}
+      OTEL_RESOURCE_ATTRIBUTES: ${OTEL_RESOURCE_ATTRIBUTES:-deployment.environment.name=production,node.type=master}
+      OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: ${OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT:-false}
