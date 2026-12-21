@@ -34,22 +34,24 @@ func (w *codexInteractionWriter) isStream() bool {
 	return strings.Contains(strings.ToLower(w.Header().Get("Content-Type")), "text/event-stream")
 }
 
-func CodexInteractionTelemetry() gin.HandlerFunc {
+func GenAIResponsesTelemetry() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if !telemetry.Enabled() || !isCodexInteractionPath(c.Request) {
+		if !telemetry.Enabled() || !isGenAIResponsesPath(c.Request) {
 			c.Next()
 			return
 		}
 
-		telemetry.BeginCodexInteraction(c)
+		telemetry.BeginGenAIResponses(c)
 		writer := &codexInteractionWriter{ResponseWriter: c.Writer, context: c}
 		c.Writer = writer
+		defer func() {
+			telemetry.FinishGenAIResponses(c, writer.Status())
+		}()
 		c.Next()
-		telemetry.FinishCodexInteraction(c, writer.Status())
 	}
 }
 
-func isCodexInteractionPath(request *http.Request) bool {
+func isGenAIResponsesPath(request *http.Request) bool {
 	if request == nil || request.Method != http.MethodPost || request.URL == nil {
 		return false
 	}

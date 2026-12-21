@@ -64,8 +64,8 @@ func main() {
 		common.FatalLog(common.LogText("failed to initialize resources: %s", err.Error()))
 		return
 	}
-	if err := telemetry.InitInteractionExporter(); err != nil {
-		common.SysError("failed to initialize LLM interaction telemetry: " + err.Error())
+	if err := telemetry.Init(); err != nil {
+		common.SysError("failed to initialize GenAI telemetry: " + err.Error())
 	}
 
 	common.SysLog(common.LogText("New API %s started", common.Version))
@@ -271,8 +271,8 @@ func main() {
 		common.SysError(common.LogText("Timed out waiting for account emails during shutdown"))
 	}
 	telemetryCtx, telemetryCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	if err := telemetry.ShutdownInteractionExporter(telemetryCtx); err != nil {
-		common.SysError("failed to flush LLM interaction telemetry: " + err.Error())
+	if err := telemetry.Shutdown(telemetryCtx); err != nil {
+		common.SysError("failed to flush GenAI telemetry: " + err.Error())
 	}
 	telemetryCancel()
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)

@@ -1,418 +1,341 @@
 package telemetry
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	otellog "go.opentelemetry.io/otel/log"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
+	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	"go.opentelemetry.io/otel/trace"
 )
 
-type otlpAnyValue struct {
-	StringValue string          `json:"stringValue,omitempty"`
-	IntValue    string          `json:"intValue,omitempty"`
-	BoolValue   *bool           `json:"boolValue,omitempty"`
-	ArrayValue  *otlpArrayValue `json:"arrayValue,omitempty"`
-}
+const (
+	instrumentationName   = "github.com/QuantumNous/new-api/telemetry"
+	genAIDetailsEventName = "gen_ai.client.inference.operation.details"
+	genAIErrorEventName   = "gen_ai.client.operation.exception"
+	defaultContentBytes   = 256 << 10
+	maxContentBytes       = 1 << 20
+)
 
-type otlpArrayValue struct {
-	Values []otlpAnyValue `json:"values"`
-}
-
-type otlpAttribute struct {
-	Key   string       `json:"key"`
-	Value otlpAnyValue `json:"value"`
-}
-
-type otlpLogRecord struct {
-	TimeUnixNano         string          `json:"timeUnixNano"`
-	ObservedTimeUnixNano string          `json:"observedTimeUnixNano"`
-	SeverityNumber       int             `json:"severityNumber"`
-	SeverityText         string          `json:"severityText"`
-	EventName            string          `json:"eventName,omitempty"`
-	Body                 otlpAnyValue    `json:"body"`
-	Attributes           []otlpAttribute `json:"attributes"`
-}
-
-type interactionExporter struct {
-	endpoint     string
-	headers      http.Header
-	client       *http.Client
-	queue        chan Interaction
-	batchSize    int
-	batchBytes   int
-	flushEvery   time.Duration
-	done         chan struct{}
-	lastErrorLog time.Time
-	dropped      atomic.Uint64
+type runtime struct {
+	logger          otellog.Logger
+	tracer          trace.Tracer
+	loggerProvider  *sdklog.LoggerProvider
+	tracerProvider  *sdktrace.TracerProvider
+	captureContent  bool
+	maxContentBytes int
 }
 
 var (
-	exporterMu sync.RWMutex
-	exporter   *interactionExporter
+	telemetryMu sync.RWMutex
+	telemetry   *runtime
 )
 
-func InitInteractionExporter() error {
-	if common.GetEnvOrDefaultBool("OTEL_SDK_DISABLED", false) || !common.GetEnvOrDefaultBool("LLM_TELEMETRY_ENABLED", false) {
+func Init() error {
+	if common.GetEnvOrDefaultBool("OTEL_SDK_DISABLED", false) ||
+		!common.GetEnvOrDefaultBool("GENAI_TELEMETRY_ENABLED", false) {
 		return nil
 	}
-
-	endpoint, err := otlpLogsEndpoint()
-	if err != nil {
+	if err := validateOTLPEndpoints(); err != nil {
 		return err
 	}
-	queueSize := positiveEnv("LLM_TELEMETRY_QUEUE_SIZE", 1024)
-	batchSize := positiveEnv("LLM_TELEMETRY_BATCH_SIZE", 20)
-	batchMegabytes := positiveEnv("LLM_TELEMETRY_BATCH_MB", 16)
-	flushMilliseconds := positiveEnv("LLM_TELEMETRY_FLUSH_MS", 1000)
-	timeoutSeconds := positiveEnv("LLM_TELEMETRY_EXPORT_TIMEOUT_SECONDS", 15)
 
-	configured := &interactionExporter{
-		endpoint:   endpoint,
-		headers:    parseOTLPHeaders(os.Getenv("OTEL_EXPORTER_OTLP_HEADERS")),
-		client:     &http.Client{Timeout: time.Duration(timeoutSeconds) * time.Second},
-		queue:      make(chan Interaction, queueSize),
-		batchSize:  batchSize,
-		batchBytes: batchMegabytes << 20,
-		flushEvery: time.Duration(flushMilliseconds) * time.Millisecond,
-		done:       make(chan struct{}),
-	}
-
-	exporterMu.Lock()
-	if exporter != nil {
-		exporterMu.Unlock()
+	telemetryMu.RLock()
+	alreadyInitialized := telemetry != nil
+	telemetryMu.RUnlock()
+	if alreadyInitialized {
 		return nil
 	}
-	exporter = configured
-	exporterMu.Unlock()
 
-	go configured.run()
-	common.SysLog("LLM interaction telemetry enabled")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	logExporter, err := otlploghttp.New(ctx)
+	if err != nil {
+		return fmt.Errorf("create OTLP log exporter: %w", err)
+	}
+	traceExporter, err := otlptracehttp.New(ctx)
+	if err != nil {
+		_ = logExporter.Shutdown(ctx)
+		return fmt.Errorf("create OTLP trace exporter: %w", err)
+	}
+	res, err := telemetryResource(ctx)
+	if err != nil {
+		_ = logExporter.Shutdown(ctx)
+		_ = traceExporter.Shutdown(ctx)
+		return err
+	}
+	sampler, err := traceSampler()
+	if err != nil {
+		_ = logExporter.Shutdown(ctx)
+		_ = traceExporter.Shutdown(ctx)
+		return err
+	}
+
+	loggerProvider := sdklog.NewLoggerProvider(
+		sdklog.WithResource(res),
+		sdklog.WithProcessor(sdklog.NewBatchProcessor(logExporter)),
+	)
+	tracerProvider := sdktrace.NewTracerProvider(
+		sdktrace.WithResource(res),
+		sdktrace.WithSampler(sampler),
+		sdktrace.WithBatcher(traceExporter),
+	)
+	configured := &runtime{
+		logger: loggerProvider.Logger(
+			instrumentationName,
+			otellog.WithInstrumentationVersion(common.Version),
+		),
+		tracer: tracerProvider.Tracer(
+			instrumentationName,
+			trace.WithInstrumentationVersion(common.Version),
+		),
+		loggerProvider: loggerProvider,
+		tracerProvider: tracerProvider,
+		captureContent: common.GetEnvOrDefaultBool(
+			"OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT",
+			false,
+		),
+		maxContentBytes: min(
+			positiveEnv("GENAI_TELEMETRY_MAX_CONTENT_BYTES", defaultContentBytes),
+			maxContentBytes,
+		),
+	}
+
+	telemetryMu.Lock()
+	if telemetry != nil {
+		telemetryMu.Unlock()
+		_ = loggerProvider.Shutdown(ctx)
+		_ = tracerProvider.Shutdown(ctx)
+		return nil
+	}
+	telemetry = configured
+	telemetryMu.Unlock()
+
+	common.SysLog("GenAI telemetry enabled with OpenTelemetry semantic conventions")
 	return nil
 }
 
 func Enabled() bool {
-	exporterMu.RLock()
-	defer exporterMu.RUnlock()
-	return exporter != nil
+	return currentTelemetry() != nil
 }
 
-func EmitInteraction(interaction Interaction) {
-	exporterMu.RLock()
-	current := exporter
+func currentTelemetry() *runtime {
+	telemetryMu.RLock()
+	defer telemetryMu.RUnlock()
+	return telemetry
+}
+
+func emitInteraction(ctx context.Context, interaction Interaction) {
+	current := currentTelemetry()
 	if current == nil {
-		exporterMu.RUnlock()
 		return
 	}
-	select {
-	case current.queue <- interaction:
-	default:
-		current.dropped.Add(1)
+	body, err := common.Marshal(interaction)
+	if err != nil {
+		common.SysError("marshal GenAI interaction failed: " + err.Error())
+		return
 	}
-	exporterMu.RUnlock()
+
+	record := interactionLogRecord(interaction, string(body))
+	current.logger.Emit(ctx, record)
+	if interaction.ErrorType != "" {
+		current.logger.Emit(ctx, exceptionLogRecord(interaction))
+	}
 }
 
-func ShutdownInteractionExporter(ctx context.Context) error {
-	exporterMu.Lock()
-	current := exporter
-	exporter = nil
-	exporterMu.Unlock()
+func Shutdown(ctx context.Context) error {
+	telemetryMu.Lock()
+	current := telemetry
+	telemetry = nil
+	telemetryMu.Unlock()
 	if current == nil {
 		return nil
 	}
-
-	close(current.queue)
-	select {
-	case <-current.done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return errors.Join(
+		current.loggerProvider.Shutdown(ctx),
+		current.tracerProvider.Shutdown(ctx),
+	)
 }
 
-func (e *interactionExporter) run() {
-	defer close(e.done)
-	ticker := time.NewTicker(e.flushEvery)
-	defer ticker.Stop()
-
-	batch := make([]otlpLogRecord, 0, e.batchSize)
-	batchBytes := 0
-	pendingDrops := uint64(0)
-	lastDropLog := time.Time{}
-	reportDrops := func(force bool) {
-		pendingDrops += e.dropped.Swap(0)
-		if pendingDrops == 0 || (!force && !lastDropLog.IsZero() && time.Since(lastDropLog) < 30*time.Second) {
-			return
-		}
-		common.SysError(fmt.Sprintf("dropped %d LLM interaction telemetry events because the queue was full", pendingDrops))
-		pendingDrops = 0
-		lastDropLog = time.Now()
-	}
-	flush := func() {
-		if len(batch) == 0 {
-			return
-		}
-		if err := e.export(batch); err != nil && time.Since(e.lastErrorLog) >= 30*time.Second {
-			common.SysError("export LLM interactions failed: " + err.Error())
-			e.lastErrorLog = time.Now()
-		}
-		batch = batch[:0]
-		batchBytes = 0
-	}
-
-	for {
-		select {
-		case interaction, ok := <-e.queue:
-			if !ok {
-				flush()
-				reportDrops(true)
-				return
-			}
-			body, err := common.Marshal(interaction)
-			if err != nil {
-				if time.Since(e.lastErrorLog) >= 30*time.Second {
-					common.SysError("marshal LLM interaction failed: " + err.Error())
-					e.lastErrorLog = time.Now()
-				}
-				continue
-			}
-			if len(batch) > 0 && batchBytes+len(body) > e.batchBytes {
-				flush()
-			}
-			batch = append(batch, interactionLogRecord(interaction, string(body)))
-			batchBytes += len(body)
-			if len(batch) >= e.batchSize || batchBytes >= e.batchBytes {
-				flush()
-			}
-		case <-ticker.C:
-			flush()
-			reportDrops(false)
-		}
-	}
-}
-
-func (e *interactionExporter) export(records []otlpLogRecord) error {
-	payload := map[string]any{
-		"resourceLogs": []any{
-			map[string]any{
-				"resource": map[string]any{
-					"attributes": resourceAttributes(),
-				},
-				"scopeLogs": []any{
-					map[string]any{
-						"scope":      map[string]any{"name": "github.com/QuantumNous/new-api/telemetry"},
-						"logRecords": records,
-					},
-				},
-			},
-		},
-	}
-	body, err := common.Marshal(payload)
-	if err != nil {
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, e.endpoint, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	for key, values := range e.headers {
-		for _, value := range values {
-			req.Header.Add(key, value)
-		}
-	}
-
-	resp, err := e.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("OTLP endpoint returned status %d", resp.StatusCode)
-	}
-	return nil
-}
-
-func resourceAttributes() []otlpAttribute {
-	values := map[string]string{
-		"service.name":                common.GetEnvOrDefaultString("OTEL_SERVICE_NAME", "new-api"),
-		"deployment.environment.name": common.GetEnvOrDefaultString("OTEL_RESOURCE_ENVIRONMENT", "production"),
-	}
-	if version := strings.TrimSpace(os.Getenv("OTEL_SERVICE_VERSION")); version != "" {
-		values["service.version"] = version
-	}
-	for _, part := range strings.Split(os.Getenv("OTEL_RESOURCE_ATTRIBUTES"), ",") {
-		key, value, ok := strings.Cut(part, "=")
-		if !ok {
-			continue
-		}
-		key = strings.TrimSpace(key)
-		value = strings.TrimSpace(value)
-		if key == "" || value == "" {
-			continue
-		}
-		if decoded, err := url.QueryUnescape(value); err == nil {
-			value = decoded
-		}
-		values[key] = value
-	}
-
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	attributes := make([]otlpAttribute, 0, len(keys))
-	for _, key := range keys {
-		attributes = append(attributes, stringAttribute(key, values[key]))
-	}
-	return attributes
-}
-
-func interactionLogRecord(interaction Interaction, body string) otlpLogRecord {
+func interactionLogRecord(interaction Interaction, body string) otellog.Record {
+	var record otellog.Record
 	timestamp, err := time.Parse(time.RFC3339Nano, interaction.Timestamp)
 	if err != nil {
 		timestamp = time.Now()
 	}
-	now := time.Now()
-	attributes := compactAttributes([]otlpAttribute{
-		stringAttribute("request_id", interaction.RequestID),
-		stringAttribute("client_request_id", interaction.ClientRequestID),
-		stringAttribute("user", interaction.User),
-		intAttribute("user_id", interaction.UserID),
-		intAttribute("token_id", interaction.TokenID),
-		stringAttribute("session_id", interaction.SessionID),
-		stringAttribute("thread_id", interaction.ThreadID),
-		stringAttribute("parent_thread_id", interaction.ParentThreadID),
-		stringAttribute("turn_id", interaction.TurnID),
-		stringAttribute("root_turn_id", interaction.RootTurnID),
-		stringAttribute("api", interaction.API),
-		stringAttribute("protocol", interaction.Protocol),
-		stringAttribute("provider", interaction.Provider),
-		stringAttribute("model", interaction.Model),
-		intAttribute("channel_id", interaction.ChannelID),
-		boolAttribute("stream", interaction.Stream),
-		intAttribute("status_code", interaction.StatusCode),
-		stringAttribute("interaction_status", interaction.InteractionStatus),
-		intAttribute("input_tokens", interaction.InputTokens),
-		intAttribute("output_tokens", interaction.OutputTokens),
-		intAttribute("cached_tokens", interaction.CachedTokens),
-		intAttribute("reasoning_tokens", interaction.ReasoningTokens),
-		stringAttribute("thinking_level", interaction.ThinkingLevel),
-		int64Attribute("ttft_ms", interaction.TTFTMs),
-		int64Attribute("duration_ms", interaction.DurationMs),
-		stringAttribute("user_turn_source", interaction.UserTurnSource),
-		intAttribute("request_tool_count", interaction.RequestToolCount),
-		boolAttribute("has_tools", interaction.HasTools),
-		intAttribute("tool_call_count", interaction.ToolCallCount),
-		boolAttribute("has_tool_calls", interaction.HasToolCalls),
-		stringArrayAttribute("request_tool_names", interaction.RequestToolNames),
-		stringArrayAttribute("request_tool_types", interaction.RequestToolTypes),
-		stringArrayAttribute("called_tool_names", interaction.CalledToolNames),
-		stringArrayAttribute("called_tool_types", interaction.CalledToolTypes),
-	})
-	return otlpLogRecord{
-		TimeUnixNano:         strconv.FormatInt(timestamp.UnixNano(), 10),
-		ObservedTimeUnixNano: strconv.FormatInt(now.UnixNano(), 10),
-		SeverityNumber:       9,
-		SeverityText:         "info",
-		EventName:            interaction.EventName,
-		Body:                 otlpAnyValue{StringValue: body},
-		Attributes:           attributes,
+	record.SetTimestamp(timestamp)
+	record.SetObservedTimestamp(time.Now())
+	record.SetEventName(genAIDetailsEventName)
+	record.SetSeverity(otellog.SeverityInfo)
+	record.SetSeverityText("INFO")
+	record.SetBody(attribute.StringValue(body))
+	record.AddAttributes(interactionAttributes(interaction)...)
+	return record
+}
+
+func exceptionLogRecord(interaction Interaction) otellog.Record {
+	var record otellog.Record
+	record.SetTimestamp(time.Now())
+	record.SetObservedTimestamp(time.Now())
+	record.SetEventName(genAIErrorEventName)
+	record.SetSeverity(otellog.SeverityWarn)
+	record.SetSeverityText("WARN")
+	record.AddAttributes(
+		attribute.String("exception.type", interaction.ErrorType),
+		attribute.String("gen_ai.operation.name", interaction.OperationName),
+		attribute.String("gen_ai.provider.name", interaction.Provider),
+	)
+	return record
+}
+
+func interactionAttributes(interaction Interaction) []attribute.KeyValue {
+	attributes := make([]attribute.KeyValue, 0, 24)
+	attributes = appendString(attributes, "gen_ai.operation.name", interaction.OperationName)
+	attributes = appendString(attributes, "gen_ai.provider.name", interaction.Provider)
+	attributes = appendString(attributes, "gen_ai.request.model", interaction.RequestModel)
+	attributes = appendString(attributes, "gen_ai.response.model", interaction.ResponseModel)
+	attributes = appendString(attributes, "gen_ai.response.id", interaction.ResponseID)
+	attributes = appendString(attributes, "gen_ai.conversation.id", interaction.ConversationID)
+	attributes = appendString(attributes, "gen_ai.request.previous_response.id", interaction.PreviousResponseID)
+	attributes = appendString(attributes, "gen_ai.request.reasoning.level", interaction.ReasoningLevel)
+	attributes = appendString(attributes, "gen_ai.output.type", interaction.OutputType)
+	attributes = appendString(attributes, "server.address", interaction.ServerAddress)
+	attributes = appendString(attributes, "error.type", interaction.ErrorType)
+	attributes = appendString(attributes, "newapi.request.id", interaction.RequestID)
+	if interaction.ServerPort > 0 {
+		attributes = append(attributes, attribute.Int("server.port", interaction.ServerPort))
 	}
-}
-
-func stringAttribute(key, value string) otlpAttribute {
-	return otlpAttribute{Key: key, Value: otlpAnyValue{StringValue: value}}
-}
-
-func intAttribute(key string, value int) otlpAttribute {
-	return int64Attribute(key, int64(value))
-}
-
-func int64Attribute(key string, value int64) otlpAttribute {
-	return otlpAttribute{Key: key, Value: otlpAnyValue{IntValue: strconv.FormatInt(value, 10)}}
-}
-
-func boolAttribute(key string, value bool) otlpAttribute {
-	return otlpAttribute{Key: key, Value: otlpAnyValue{BoolValue: &value}}
-}
-
-func stringArrayAttribute(key string, values []string) otlpAttribute {
-	array := &otlpArrayValue{Values: make([]otlpAnyValue, 0, len(values))}
-	for _, value := range values {
-		if value != "" {
-			array.Values = append(array.Values, otlpAnyValue{StringValue: value})
+	if interaction.RequestMaxTokens > 0 {
+		attributes = append(attributes, attribute.Int("gen_ai.request.max_tokens", interaction.RequestMaxTokens))
+	}
+	if interaction.Provider == "openai" {
+		attributes = appendString(attributes, "openai.api.type", "responses")
+		attributes = appendString(attributes, "openai.request.service_tier", interaction.RequestServiceTier)
+		attributes = appendString(attributes, "openai.response.service_tier", interaction.ResponseServiceTier)
+		attributes = appendString(attributes, "openai.response.system_fingerprint", interaction.SystemFingerprint)
+	}
+	if interaction.Stream {
+		attributes = append(attributes, attribute.Bool("gen_ai.request.stream", true))
+		if interaction.HasTTFT {
+			attributes = append(attributes, attribute.Float64(
+				"gen_ai.response.time_to_first_chunk",
+				float64(interaction.TTFTMs)/1000,
+			))
 		}
 	}
-	return otlpAttribute{Key: key, Value: otlpAnyValue{ArrayValue: array}}
+	if interaction.ConversationCompacted {
+		attributes = append(attributes, attribute.Bool("gen_ai.conversation.compacted", true))
+	}
+	if interaction.InputTokens > 0 {
+		attributes = append(attributes, attribute.Int("gen_ai.usage.input_tokens", interaction.InputTokens))
+	}
+	if interaction.OutputTokens > 0 {
+		attributes = append(attributes, attribute.Int("gen_ai.usage.output_tokens", interaction.OutputTokens))
+	}
+	if interaction.CachedTokens > 0 {
+		attributes = append(attributes, attribute.Int("gen_ai.usage.cache_read.input_tokens", interaction.CachedTokens))
+	}
+	if interaction.CacheWriteTokens > 0 {
+		attributes = append(attributes, attribute.Int("gen_ai.usage.cache_write.input_tokens", interaction.CacheWriteTokens))
+	}
+	if interaction.ReasoningTokens > 0 {
+		attributes = append(attributes, attribute.Int("gen_ai.usage.reasoning.output_tokens", interaction.ReasoningTokens))
+	}
+	if len(interaction.FinishReasons) > 0 {
+		attributes = append(attributes, attribute.StringSlice("gen_ai.response.finish_reasons", interaction.FinishReasons))
+	}
+	return attributes
+}
+func appendString(values []attribute.KeyValue, key, value string) []attribute.KeyValue {
+	if value == "" {
+		return values
+	}
+	return append(values, attribute.String(key, value))
 }
 
-func compactAttributes(attributes []otlpAttribute) []otlpAttribute {
-	result := make([]otlpAttribute, 0, len(attributes))
-	for _, attribute := range attributes {
-		value := attribute.Value
-		if value.StringValue == "" && value.IntValue == "" && value.BoolValue == nil &&
-			(value.ArrayValue == nil || len(value.ArrayValue.Values) == 0) {
-			continue
-		}
-		result = append(result, attribute)
+func telemetryResource(ctx context.Context) (*resource.Resource, error) {
+	attributes := []attribute.KeyValue{
+		semconv.ServiceName(common.GetEnvOrDefaultString("OTEL_SERVICE_NAME", "new-api")),
 	}
-	return result
+	if version := strings.TrimSpace(os.Getenv("OTEL_SERVICE_VERSION")); version != "" {
+		attributes = append(attributes, semconv.ServiceVersion(version))
+	}
+	res, err := resource.New(
+		ctx,
+		resource.WithFromEnv(),
+		resource.WithTelemetrySDK(),
+		resource.WithAttributes(attributes...),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create OpenTelemetry resource: %w", err)
+	}
+	return res, nil
 }
 
-func otlpLogsEndpoint() (string, error) {
-	endpoint := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"))
-	if endpoint == "" {
-		endpoint = strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
-		if endpoint != "" {
-			endpoint = strings.TrimRight(endpoint, "/")
-			if !strings.HasSuffix(endpoint, "/v1/logs") {
-				endpoint += "/v1/logs"
-			}
-		}
+func validateOTLPEndpoints() error {
+	shared := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
+	logs := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"))
+	traces := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
+	if shared == "" && (logs == "" || traces == "") {
+		return errors.New(
+			"GENAI_TELEMETRY_ENABLED requires OTEL_EXPORTER_OTLP_ENDPOINT or both signal-specific endpoints",
+		)
 	}
-	if endpoint == "" {
-		return "", errors.New("LLM_TELEMETRY_ENABLED requires OTEL_EXPORTER_OTLP_ENDPOINT or OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
-	}
-	parsed, err := url.Parse(endpoint)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return "", fmt.Errorf("invalid OTLP logs endpoint %q", endpoint)
-	}
-	return endpoint, nil
+	return nil
 }
 
-func parseOTLPHeaders(raw string) http.Header {
-	headers := make(http.Header)
-	for _, part := range strings.Split(raw, ",") {
-		key, value, ok := strings.Cut(part, "=")
-		if !ok {
-			continue
-		}
-		key = strings.TrimSpace(key)
-		value = strings.TrimSpace(value)
-		if key == "" || value == "" {
-			continue
-		}
-		if decoded, err := url.QueryUnescape(value); err == nil {
-			value = decoded
-		}
-		headers.Add(key, value)
+func traceSampler() (sdktrace.Sampler, error) {
+	name := strings.TrimSpace(os.Getenv("OTEL_TRACES_SAMPLER"))
+	if name == "" {
+		name = "parentbased_always_on"
 	}
-	return headers
+	ratio := func() (sdktrace.Sampler, error) {
+		value := strings.TrimSpace(os.Getenv("OTEL_TRACES_SAMPLER_ARG"))
+		if value == "" {
+			return nil, errors.New("OTEL_TRACES_SAMPLER_ARG is required for ratio sampling")
+		}
+		parsed, err := strconv.ParseFloat(value, 64)
+		if err != nil || parsed < 0 || parsed > 1 {
+			return nil, fmt.Errorf("invalid OTEL_TRACES_SAMPLER_ARG %q", value)
+		}
+		return sdktrace.TraceIDRatioBased(parsed), nil
+	}
+
+	switch name {
+	case "always_on":
+		return sdktrace.AlwaysSample(), nil
+	case "always_off":
+		return sdktrace.NeverSample(), nil
+	case "parentbased_always_on":
+		return sdktrace.ParentBased(sdktrace.AlwaysSample()), nil
+	case "parentbased_always_off":
+		return sdktrace.ParentBased(sdktrace.NeverSample()), nil
+	case "traceidratio":
+		return ratio()
+	case "parentbased_traceidratio":
+		sampler, err := ratio()
+		if err != nil {
+			return nil, err
+		}
+		return sdktrace.ParentBased(sampler), nil
+	default:
+		return nil, fmt.Errorf("unsupported OTEL_TRACES_SAMPLER %q", name)
+	}
 }
 
 func positiveEnv(name string, fallback int) int {
